@@ -52,6 +52,9 @@ fun BasicPanel(vm: EditorViewModel) {
     val y = box?.offsetY ?: json.optDouble("offsetY", 0.0)
     val scale = box?.scale ?: json.optDouble("scale", 1.0)
     val rotation = json.optDouble("rotation", 0.0).takeIf { clip.keysUs.isEmpty() } ?: (box?.rotation ?: 0.0)
+    val rotX = json.optDouble("rotateX", 0.0)
+    val rotY = json.optDouble("rotateY", 0.0)
+    val zOff = json.optDouble("zOffset", 0.0)
 
     /** Sets the clip's [property] to [value]: on its key under the playhead when it has keys. */
     fun set(property: String, value: Double, gesture: String?) {
@@ -69,7 +72,7 @@ fun BasicPanel(vm: EditorViewModel) {
     fun reset() {
         if (clip.keysUs.isNotEmpty()) {
             val batch = JSONArray()
-            listOf("offsetX" to 0.0, "offsetY" to 0.0, "scale" to 1.0, "rotation" to 0.0).forEach { (p, v) ->
+            listOf("offsetX" to 0.0, "offsetY" to 0.0, "scale" to 1.0, "rotation" to 0.0, "rotateX" to 0.0, "rotateY" to 0.0, "zOffset" to 0.0).forEach { (p, v) ->
                 val at = ((vm.playhead - clip.startUs).toDouble() / clip.durationUs.coerceAtLeast(1)).coerceIn(0.0, 1.0)
                 batch.put(JSONObject().put("op", "setClipKey").put("clipId", clip.id).put("property", p).put("at", at).put("value", v))
             }
@@ -77,12 +80,13 @@ fun BasicPanel(vm: EditorViewModel) {
         } else {
             vm.command(
                 JSONObject().put("op", "setClipTransform").put("clipId", clip.id)
-                    .put("offsetX", 0.0).put("offsetY", 0.0).put("scale", 1.0).put("rotation", 0.0),
+                    .put("offsetX", 0.0).put("offsetY", 0.0).put("scale", 1.0).put("rotation", 0.0)
+                    .put("rotateX", 0.0).put("rotateY", 0.0).put("zOffset", 0.0),
             )
         }
     }
 
-    PanelFrame("Basic", vm, height = 210.dp, left = {
+    PanelFrame("Basic", vm, height = if (tab == 3) 232.dp else 210.dp, left = {
         Row(Modifier.clickable(onClick = ::reset).padding(vertical = 8.dp, horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Glyph(LucideIcons.RotateCcw, Palette.DockText, size = 18.dp)
             Spacer(Modifier.width(6.dp))
@@ -90,7 +94,7 @@ fun BasicPanel(vm: EditorViewModel) {
         }
     }) {
         Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            listOf("Position", "Zoom", "Rotate").forEachIndexed { i, t ->
+            listOf("Position", "Zoom", "Rotate", "2.5D").forEachIndexed { i, t ->
                 Text(
                     t,
                     style = Type.Body.copy(
@@ -108,7 +112,12 @@ fun BasicPanel(vm: EditorViewModel) {
                     RulerRow("Y axis", (-y * 100).toFloat(), -300f..300f, { set("offsetY", -it / 100.0, "basic-y") }, vm::endGesture)
                 }
                 1 -> RulerRow(null, (scale * 100).toFloat(), 5f..800f, { set("scale", it / 100.0, "basic-zoom") }, vm::endGesture, unit = "%")
-                else -> RulerRow(null, rotation.toFloat(), -180f..180f, { set("rotation", it.toDouble(), "basic-rotate") }, vm::endGesture, unit = "°")
+                2 -> RulerRow(null, rotation.toFloat(), -180f..180f, { set("rotation", it.toDouble(), "basic-rotate") }, vm::endGesture, unit = "°")
+                else -> {
+                    RulerRow("Tilt X", rotX.toFloat(), -75f..75f, { set("rotateX", it.toDouble(), "basic-rotx") }, vm::endGesture, unit = "°")
+                    RulerRow("Tilt Y", rotY.toFloat(), -75f..75f, { set("rotateY", it.toDouble(), "basic-roty") }, vm::endGesture, unit = "°")
+                    RulerRow("Depth", (zOff * 100).toFloat(), -100f..100f, { set("zOffset", it / 100.0, "basic-zoff") }, vm::endGesture)
+                }
             }
         }
     }

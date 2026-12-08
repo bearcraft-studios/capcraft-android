@@ -960,6 +960,26 @@ private fun DrawScope.drawClip(
             // a title is known by its words alone
             clipRectRounded(inner, radius) { drawLabel(clip.text.ifBlank { clip.name }.replace('\n', ' '), if (clip.kind == "text") null else textIcon, inner, measurer, dp) }
         }
+        "svg", "lottie", "model3d", "threejs" -> {
+            val fill = when (clip.kind) {
+                "svg" -> Color(0xFF0F5C66)
+                "lottie" -> Color(0xFF8C4A14)
+                "model3d" -> Color(0xFF34317A)
+                else -> Color(0xFF135C44)
+            }
+            val badge = when (clip.kind) {
+                "svg" -> "SVG"
+                "lottie" -> "Lottie"
+                "model3d" -> "3D"
+                else -> "3D JS"
+            }
+            drawRoundRect(fill, inner.topLeft, inner.size, CornerRadius(radius))
+            clipRectRounded(inner, radius) {
+                var x = max(inner.left, 0f) + 6 * dp
+                x = drawChip(badge, x, inner, Color(0xD9FFFFFF), fill, measurer, dp)
+                drawChip(clip.name, x, inner, Color(0x28000000), Color.White, measurer, dp)
+            }
+        }
         else -> {
             val filter = kind == RowKind.FILTER
             val fill = if (filter) Palette.FilterClip else Palette.EffectClip

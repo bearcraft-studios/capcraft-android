@@ -166,7 +166,14 @@ internal class VideoSurfaceDecoder(val path: String) {
         if (isPlaying && !exactMode && !scrubFast) {
             return updateFrameAsync(targetUs)
         }
-        stopPump()
+        if (!pumpNeedsReinit && !stopPump()) {
+            pumpNeedsReinit = true
+        }
+        if (pumpNeedsReinit) {
+            pumpNeedsReinit = false
+            PerfLog.w("Decoder", "reinitializing '${path.substringAfterLast('/')}' before sync")
+            release()
+        }
         val ok = updateFrameSync(targetUs, scrubFast, exactMode)
         if (ok) return true
         // Self-heal if the codec died or was reclaimed mid-session
@@ -204,11 +211,7 @@ internal class VideoSurfaceDecoder(val path: String) {
         desiredTargetUs = clampedTarget
         lastPlayCallMs = SystemClock.uptimeMillis()
 
-        if (!pumpActive) {
-            startPump()
-        } else {
-            synchronized(pumpLock) { pumpLock.notifyAll() }
-        }
+        startOrWakePump()
 
         if (!hasValidFrame) {
             val deadline = SystemClock.uptimeMillis() + 60L
@@ -225,11 +228,16 @@ internal class VideoSurfaceDecoder(val path: String) {
         return hasValidFrame
     }
 
-    private fun startPump() {
+    private fun startOrWakePump() {
         synchronized(pumpLock) {
-            if (pumpActive) {
+            val alive = pumpThread?.isAlive == true
+            if (pumpActive && alive) {
                 pumpLock.notifyAll()
                 return
+            }
+            if (alive) {
+                // Old thread is winding down; wait briefly so it does not touch codec concurrently
+                runCatching { pumpLock.wait(120L) }
             }
             pumpActive = true
             pumpThread = thread(
@@ -242,20 +250,25 @@ internal class VideoSurfaceDecoder(val path: String) {
         }
     }
 
-    private fun stopPump() {
+    private fun stopPump(): Boolean {
         val t: Thread?
         synchronized(pumpLock) {
-            if (!pumpActive && pumpThread == null) return
+            if (!pumpActive && pumpThread == null) return true
             pumpActive = false
             t = pumpThread
             pumpLock.notifyAll()
         }
         if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(250L) }
+            runCatching { t.join(500L) }
+            if (t.isAlive) {
+                PerfLog.w("Decoder", "pump did not stop within 500ms for '${path.substringAfterLast('/')}'")
+                return false
+            }
         }
         synchronized(pumpLock) {
             if (pumpThread === t) pumpThread = null
         }
+        return true
     }
 
     private fun pumpLoop() {
@@ -377,8 +390,11 @@ internal class VideoSurfaceDecoder(val path: String) {
                                 }
                                 val behind = pts < liveTarget - 20_000L
                                 val noStarve = behind && sinceLastRenderMs >= 28L
+                                if (lastRenderedPtsUs != Long.MIN_VALUE && pts < lastRenderedPtsUs - 40_000L) {
+                                    lastRenderedPtsUs = Long.MIN_VALUE
+                                }
                                 // Decimate >30fps streams cleanly at codec output (render=false skips SurfaceTexture push)
-                                val keepAtCadence = !behind && ptsDeltaSinceRender >= 24_000L
+                                val keepAtCadence = !behind && (lastRenderedPtsUs == Long.MIN_VALUE || (pts - lastRenderedPtsUs) >= 24_000L)
                                 val wantRender = !hasValidFrame || eos || noStarve || keepAtCadence
                                 val shouldRender = wantRender && synchronized(frameLock) { pendingTexCount < 3 }
 
@@ -441,8 +457,8 @@ internal class VideoSurfaceDecoder(val path: String) {
             }
         } finally {
             synchronized(pumpLock) {
-                pumpActive = false
                 if (pumpThread === Thread.currentThread()) {
+                    pumpActive = false
                     pumpThread = null
                 }
                 pumpLock.notifyAll()
@@ -456,8 +472,11 @@ internal class VideoSurfaceDecoder(val path: String) {
         val ext = extractor ?: return false
         val clampedTarget = clampTarget(targetUs)
 
-        // Reuse already-rendered frame if close enough
-        if (hasValidFrame && clampedTarget >= currentPtsUs - 16_000L && clampedTarget <= currentPtsUs + 16_000L) {
+        // Reuse already-rendered frame if close enough (wider tolerance on pause to avoid flushing GOP)
+        val reuseWindowUs = if (!exactMode && !scrubFast) 50_000L else 16_000L
+        if (hasValidFrame && currentPtsUs != Long.MIN_VALUE &&
+            clampedTarget >= currentPtsUs - reuseWindowUs && clampedTarget <= currentPtsUs + reuseWindowUs
+        ) {
             consumePendingTex()
             return true
         }
@@ -503,7 +522,7 @@ internal class VideoSurfaceDecoder(val path: String) {
         val maxDecodedFrames = when {
             exactMode -> 240
             scrubFast -> 6
-            needSeek -> 160
+            needSeek -> 300
             else -> 4
         }
         val maxBurstMs = 26L

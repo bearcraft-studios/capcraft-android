@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.ColorMatrix
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.opengl.GLUtils
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -11,10 +12,90 @@ import java.nio.FloatBuffer
 import kotlin.math.roundToInt
 
 /**
- * OpenGL ES 2.0 shader programs and texture helpers for real-time GPU preview compositing.
+ * OpenGL ES 3.0 / 2.0 shader programs, 3D LUT texture uploads, and multi-pass effect uniforms
+ * for real-time GPU preview compositing and zero-copy hardware video export.
  */
 internal object GpuShaders {
-    const val VERTEX_SHADER = """
+    const val EFFECT_NONE = 0
+    const val EFFECT_VIGNETTE = 1
+    const val EFFECT_BLUR_FAST = 2
+    const val EFFECT_GLOW_FAST = 3
+    const val EFFECT_PIXELATE = 4
+    const val EFFECT_TINT = 5
+    const val EFFECT_BLUR_SEPARABLE = 6
+    const val EFFECT_BRIGHT_EXTRACT = 7
+    const val EFFECT_BLOOM_COMPOSITE = 8
+    const val EFFECT_SHARPEN = 9
+    const val EFFECT_CHROMATIC = 10
+    const val EFFECT_MOTION_BLUR = 11
+    const val EFFECT_GLITCH = 12
+    const val EFFECT_VHS_CRT = 13
+    const val EFFECT_GRAIN = 14
+    const val EFFECT_FISHEYE = 15
+    const val EFFECT_WAVE = 16
+    const val EFFECT_KALEIDOSCOPE = 17
+    const val EFFECT_POSTERIZE = 18
+    const val EFFECT_INVERT = 19
+    const val EFFECT_HALFTONE = 20
+    const val EFFECT_RAINBOW = 21
+    const val EFFECT_MIRROR_SPLIT = 22
+
+    const val BLEND_NORMAL = 0
+    const val BLEND_MULTIPLY = 1
+    const val BLEND_SCREEN = 2
+    const val BLEND_OVERLAY = 3
+    const val BLEND_DARKEN = 4
+    const val BLEND_LIGHTEN = 5
+    const val BLEND_HARD_LIGHT = 6
+    const val BLEND_SOFT_LIGHT = 7
+    const val BLEND_COLOR_DODGE = 8
+    const val BLEND_COLOR_BURN = 9
+    const val BLEND_LINEAR_BURN = 10
+    const val BLEND_ADD = 11
+    const val BLEND_DIFFERENCE = 12
+    const val BLEND_EXCLUSION = 13
+
+    fun blendModeIndex(name: String): Int = when (name.trim().lowercase()) {
+        "multiply" -> BLEND_MULTIPLY
+        "screen" -> BLEND_SCREEN
+        "overlay" -> BLEND_OVERLAY
+        "darken" -> BLEND_DARKEN
+        "lighten" -> BLEND_LIGHTEN
+        "hardlight", "hard_light", "hard" -> BLEND_HARD_LIGHT
+        "softlight", "soft_light", "soft" -> BLEND_SOFT_LIGHT
+        "colordodge", "color_dodge", "dodge" -> BLEND_COLOR_DODGE
+        "colorburn", "color_burn" -> BLEND_COLOR_BURN
+        "linearburn", "linear_burn", "burn" -> BLEND_LINEAR_BURN
+        "add", "plus" -> BLEND_ADD
+        "difference" -> BLEND_DIFFERENCE
+        "exclusion" -> BLEND_EXCLUSION
+        else -> BLEND_NORMAL
+    }
+
+    private fun vertexShader(es3: Boolean): String = if (es3) {
+        """
+        #version 300 es
+        in vec2 aPos;
+        in vec2 aTexCoord;
+        uniform mat4 uMvpMatrix;
+        uniform mat4 uTexMatrix;
+        uniform vec4 uCropRect;
+        out vec2 vTexCoord;
+        out vec2 vLocalCoord;
+        out vec2 vScreenUv;
+        void main() {
+            vec4 pos = uMvpMatrix * vec4(aPos, 0.0, 1.0);
+            gl_Position = pos;
+            float invW = 1.0 / max(abs(pos.w), 0.0001);
+            vScreenUv = (pos.xy * sign(pos.w) * invW) * 0.5 + 0.5;
+            vLocalCoord = aTexCoord;
+            float cx = mix(uCropRect.x, uCropRect.z, aTexCoord.x);
+            float cy = mix(uCropRect.w, uCropRect.y, aTexCoord.y);
+            vTexCoord = (uTexMatrix * vec4(cx, cy, 0.0, 1.0)).xy;
+        }
+        """.trimIndent()
+    } else {
+        """
         attribute vec2 aPos;
         attribute vec2 aTexCoord;
         uniform mat4 uMvpMatrix;
@@ -22,44 +103,49 @@ internal object GpuShaders {
         uniform vec4 uCropRect;
         varying vec2 vTexCoord;
         varying vec2 vLocalCoord;
-        varying float vScreenX;
+        varying vec2 vScreenUv;
         void main() {
             vec4 pos = uMvpMatrix * vec4(aPos, 0.0, 1.0);
             gl_Position = pos;
-            vScreenX = pos.x * 0.5 + 0.5;
+            float invW = 1.0 / max(abs(pos.w), 0.0001);
+            vScreenUv = (pos.xy * sign(pos.w) * invW) * 0.5 + 0.5;
             vLocalCoord = aTexCoord;
             float cx = mix(uCropRect.x, uCropRect.z, aTexCoord.x);
             float cy = mix(uCropRect.w, uCropRect.y, aTexCoord.y);
             vTexCoord = (uTexMatrix * vec4(cx, cy, 0.0, 1.0)).xy;
         }
-    """
+        """.trimIndent()
+    }
 
-    private fun fragmentShader(external: Boolean): String {
-        val extHeader = if (external) "#extension GL_OES_EGL_image_external : require\n" else ""
+    private fun fragmentShader(external: Boolean, es3: Boolean): String {
+        val header = buildString {
+            if (es3) {
+                appendLine("#version 300 es")
+                if (external) appendLine("#extension GL_OES_EGL_image_external_essl3 : require")
+                appendLine("precision highp float;")
+                if (!external) appendLine("precision highp sampler3D;")
+                else appendLine("precision highp sampler3D;")
+            } else {
+                if (external) appendLine("#extension GL_OES_EGL_image_external : require")
+                appendLine("precision mediump float;")
+            }
+        }
         val samplerType = if (external) "samplerExternalOES" else "sampler2D"
-        return """
-            ${extHeader}precision mediump float;
-            uniform $samplerType uTexture;
-            uniform float uOpacity;
-            uniform float uWipeProg;
-            uniform mat4 uColorMatrix;
-            uniform vec4 uColorOffset;
-            uniform int uHasColorMatrix;
-            uniform sampler2D uLutTex;
-            uniform float uLutSize;
-            uniform float uLutMix;
-            uniform int uMaskShape;
-            uniform float uMaskSize;
-            uniform int uMaskInvert;
-            uniform int uEffectMode;
-            uniform float uEffectAmount;
-            uniform vec2 uTexelSize;
-            uniform vec4 uTintColor;
-            uniform vec4 uFlashColor;
-            varying vec2 vTexCoord;
-            varying vec2 vLocalCoord;
-            varying float vScreenX;
-
+        val inKw = if (es3) "in" else "varying"
+        val outDecl = if (es3) "out vec4 outFragColor;\n" else ""
+        val fragOut = if (es3) "outFragColor" else "gl_FragColor"
+        val texFn = if (es3) "texture" else "texture2D"
+        val lutUniform = if (es3) "uniform sampler3D uLutTex3D;" else "uniform sampler2D uLutTex2D;"
+        val lutBody = if (es3) {
+            """
+            vec3 applyLut(vec3 c) {
+                float n = max(uLutSize, 2.0);
+                vec3 uvw = clamp(c, 0.0, 1.0) * ((n - 1.0) / n) + (0.5 / n);
+                return texture(uLutTex3D, uvw).rgb;
+            }
+            """.trimIndent()
+        } else {
+            """
             vec3 applyLut(vec3 c) {
                 float n = max(uLutSize, 2.0);
                 float maxI = n - 1.0;
@@ -72,9 +158,61 @@ internal object GpuShaders {
                 float v = (gy + 0.5) / n;
                 float u0 = (b0 * n + rx + 0.5) / (n * n);
                 float u1 = (b1 * n + rx + 0.5) / (n * n);
-                vec3 s0 = texture2D(uLutTex, vec2(u0, v)).rgb;
-                vec3 s1 = texture2D(uLutTex, vec2(u1, v)).rgb;
+                vec3 s0 = texture2D(uLutTex2D, vec2(u0, v)).rgb;
+                vec3 s1 = texture2D(uLutTex2D, vec2(u1, v)).rgb;
                 return mix(s0, s1, fb);
+            }
+            """.trimIndent()
+        }
+
+        return """
+            $header
+            uniform $samplerType uTexture;
+            uniform sampler2D uBackdropTex;
+            uniform float uOpacity;
+            uniform float uWipeProg;
+            uniform mat4 uColorMatrix;
+            uniform vec4 uColorOffset;
+            uniform int uHasColorMatrix;
+            $lutUniform
+            uniform float uLutSize;
+            uniform float uLutMix;
+            uniform int uMaskShape;
+            uniform vec4 uMaskRect;
+            uniform vec4 uMaskExtra;
+            uniform int uKeyMode;
+            uniform vec4 uKeyColor;
+            uniform vec4 uKeyParams;
+            uniform int uEffectMode;
+            uniform float uEffectAmount;
+            uniform vec2 uEffectDir;
+            uniform vec4 uEffectParams;
+            uniform float uTimeSec;
+            uniform int uBlendMode;
+            uniform vec2 uTexelSize;
+            uniform vec4 uTintColor;
+            uniform vec4 uFlashColor;
+            $inKw vec2 vTexCoord;
+            $inKw vec2 vLocalCoord;
+            $inKw vec2 vScreenUv;
+            ${outDecl}
+            $lutBody
+
+            float hash12(vec2 p) {
+                vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+                p3 += dot(p3, p3.yzx + 33.33);
+                return fract((p3.x + p3.y) * p3.z);
+            }
+
+            vec3 hsv2rgb(vec3 c) {
+                vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+                vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+                return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+            }
+
+            float sdRoundedBox(vec2 p, vec2 b, float r) {
+                vec2 q = abs(p) - b + vec2(r);
+                return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
             }
 
             float sdStar5(vec2 p, float r, float rf) {
@@ -92,51 +230,222 @@ internal object GpuShaders {
 
             float maskAlpha() {
                 if (uMaskShape < 0) return 1.0;
-                vec2 p = vLocalCoord - vec2(0.5);
-                float hs = max(uMaskSize * 0.5, 0.025);
+                vec2 p = vLocalCoord - uMaskRect.xy;
+                float ang = uMaskExtra.x;
+                if (abs(ang) > 0.001) {
+                    float c = cos(ang);
+                    float s = sin(ang);
+                    p = vec2(c * p.x + s * p.y, -s * p.x + c * p.y);
+                }
+                float hw = max(uMaskRect.z, 0.015);
+                float hh = max(uMaskRect.w, 0.015);
+                float feather = max(uMaskExtra.y * 0.22, 0.008);
                 float inside = 1.0;
                 if (uMaskShape == 0) {
-                    inside = step(0.0, 0.5 - vLocalCoord.y);
+                    inside = smoothstep(-feather, feather, -p.y);
                 } else if (uMaskShape == 1) {
-                    inside = 1.0 - smoothstep(hs - 0.01, hs + 0.01, abs(p.x));
+                    float d = abs(p.x) - hw;
+                    inside = 1.0 - smoothstep(-feather, feather, d);
                 } else if (uMaskShape == 2) {
-                    float d = length(p) / hs;
-                    inside = 1.0 - smoothstep(0.98, 1.02, d);
+                    float d = length(vec2(p.x / hw, p.y / hh)) - 1.0;
+                    inside = 1.0 - smoothstep(-feather * 2.0, feather * 2.0, d);
                 } else if (uMaskShape == 4) {
-                    vec2 hp = vec2(p.x, -p.y + hs * 0.35) / max(hs * 1.15, 0.02);
+                    float s = min(hw, hh);
+                    vec2 hp = vec2(p.x, -p.y + s * 0.35) / max(s * 1.15, 0.02);
                     hp.y -= sqrt(abs(hp.x)) * 0.55;
-                    float d = length(hp);
-                    inside = 1.0 - smoothstep(0.82, 0.88, d);
+                    float d = length(hp) - 0.84;
+                    inside = 1.0 - smoothstep(-feather * 2.0, feather * 2.0, d);
                 } else if (uMaskShape == 5) {
-                    float d = sdStar5(vec2(p.x, -p.y), hs, 0.45);
-                    inside = 1.0 - smoothstep(-0.01, 0.01, d);
+                    float d = sdStar5(vec2(p.x, -p.y), min(hw, hh), 0.45);
+                    inside = 1.0 - smoothstep(-feather, feather, d);
                 } else {
-                    float dx = abs(p.x) / hs;
-                    float dy = abs(p.y) / hs;
-                    float d = max(dx, dy);
-                    inside = 1.0 - smoothstep(0.98, 1.02, d);
+                    float corner = uMaskExtra.z * min(hw, hh);
+                    float d = sdRoundedBox(p, vec2(hw, hh), corner);
+                    inside = 1.0 - smoothstep(-feather, feather, d);
                 }
-                return (uMaskInvert != 0) ? (1.0 - inside) : inside;
+                return (uMaskExtra.w > 0.5) ? (1.0 - inside) : inside;
+            }
+
+            vec4 applyChromaLumaKey(vec4 col) {
+                if (uKeyMode == 1) {
+                    float sim = clamp(uKeyParams.x, 0.02, 0.95);
+                    float soft = clamp(uKeyParams.y, 0.01, 0.65);
+                    float spill = clamp(uKeyParams.z, 0.0, 1.0);
+                    float y1 = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+                    float cb1 = (col.b - y1) * 0.564;
+                    float cr1 = (col.r - y1) * 0.713;
+                    float y2 = dot(uKeyColor.rgb, vec3(0.299, 0.587, 0.114));
+                    float cb2 = (uKeyColor.b - y2) * 0.564;
+                    float cr2 = (uKeyColor.r - y2) * 0.713;
+                    float dist = length(vec2(cb1 - cb2, cr1 - cr2)) * 1.85;
+                    float alpha = smoothstep(sim * 0.55, sim * 0.55 + soft * 0.75 + 0.02, dist);
+                    if (spill > 0.01 && alpha > 0.01 && alpha < 0.99) {
+                        float desat = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+                        col.rgb = mix(col.rgb, vec3(desat), (1.0 - alpha) * spill * 0.8);
+                    }
+                    col.a *= alpha;
+                } else if (uKeyMode == 2) {
+                    float thresh = clamp(uKeyParams.x, 0.01, 0.98);
+                    float soft = clamp(uKeyParams.y, 0.01, 0.5);
+                    float luma = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+                    float alpha = smoothstep(thresh, thresh + soft, luma);
+                    if (uKeyParams.z > 0.5) alpha = 1.0 - alpha;
+                    col.a *= alpha;
+                }
+                return col;
+            }
+
+            vec3 applyBlendOp(vec3 dst, vec3 src, int mode) {
+                if (mode == 1) return dst * src;
+                if (mode == 2) return 1.0 - (1.0 - dst) * (1.0 - src);
+                if (mode == 3) {
+                    return mix(2.0 * dst * src, 1.0 - 2.0 * (1.0 - dst) * (1.0 - src), step(0.5, dst));
+                }
+                if (mode == 4) return min(dst, src);
+                if (mode == 5) return max(dst, src);
+                if (mode == 6) {
+                    return mix(2.0 * dst * src, 1.0 - 2.0 * (1.0 - dst) * (1.0 - src), step(0.5, src));
+                }
+                if (mode == 7) {
+                    vec3 d = mix((16.0 * dst - 12.0) * dst + 4.0 * dst, sqrt(max(dst, vec3(0.0))), step(0.25, dst));
+                    vec3 lo = dst - (1.0 - 2.0 * src) * dst * (1.0 - dst);
+                    vec3 hi = dst + (2.0 * src - 1.0) * (d - dst);
+                    return mix(lo, hi, step(0.5, src));
+                }
+                if (mode == 8) return min(vec3(1.0), dst / max(vec3(0.002), 1.0 - src));
+                if (mode == 9) return max(vec3(0.0), 1.0 - (1.0 - dst) / max(vec3(0.002), src));
+                if (mode == 10) return max(vec3(0.0), dst + src - 1.0);
+                if (mode == 11) return min(vec3(1.0), dst + src);
+                if (mode == 12) return abs(dst - src);
+                if (mode == 13) return dst + src - 2.0 * dst * src;
+                return src;
             }
 
             vec4 sampleBase(vec2 uv) {
                 if (uEffectMode == 4) {
-                    float cells = 28.0;
+                    float cells = max(uEffectAmount, 8.0);
                     vec2 q = floor(uv * cells) / cells + vec2(0.5 / cells);
-                    return texture2D(uTexture, clamp(q, 0.0, 1.0));
+                    return $texFn(uTexture, clamp(q, 0.0, 1.0));
                 }
-                vec4 c = texture2D(uTexture, uv);
+                if (uEffectMode == 6) {
+                    float scale = max(uEffectAmount, 0.5);
+                    vec2 step = uEffectDir * uTexelSize * scale;
+                    vec4 acc = $texFn(uTexture, clamp(uv, 0.0, 1.0)) * 0.227027;
+                    acc += $texFn(uTexture, clamp(uv + step * 1.384615, 0.0, 1.0)) * 0.316216;
+                    acc += $texFn(uTexture, clamp(uv - step * 1.384615, 0.0, 1.0)) * 0.316216;
+                    acc += $texFn(uTexture, clamp(uv + step * 3.230769, 0.0, 1.0)) * 0.070270;
+                    acc += $texFn(uTexture, clamp(uv - step * 3.230769, 0.0, 1.0)) * 0.070270;
+                    return acc;
+                }
+                if (uEffectMode == 7) {
+                    vec4 c = $texFn(uTexture, uv);
+                    float luma = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+                    float thr = clamp(uEffectParams.x, 0.1, 0.95);
+                    float w = smoothstep(thr, min(thr + 0.3, 1.0), luma);
+                    vec3 tint = mix(vec3(1.0), uTintColor.rgb, uTintColor.a);
+                    return vec4(c.rgb * tint * w * uEffectAmount, c.a);
+                }
+                if (uEffectMode == 8) {
+                    vec4 orig = $texFn(uBackdropTex, uv);
+                    vec4 glow = $texFn(uTexture, uv);
+                    vec3 mixed = 1.0 - (1.0 - orig.rgb) * (1.0 - clamp(glow.rgb * uEffectAmount, 0.0, 1.0));
+                    return vec4(mixed, orig.a);
+                }
+                if (uEffectMode == 9) {
+                    vec4 c = $texFn(uTexture, uv);
+                    vec4 n = $texFn(uTexture, clamp(uv + vec2(0.0, -uTexelSize.y), 0.0, 1.0));
+                    vec4 s = $texFn(uTexture, clamp(uv + vec2(0.0, uTexelSize.y), 0.0, 1.0));
+                    vec4 w = $texFn(uTexture, clamp(uv + vec2(-uTexelSize.x, 0.0), 0.0, 1.0));
+                    vec4 e = $texFn(uTexture, clamp(uv + vec2(uTexelSize.x, 0.0), 0.0, 1.0));
+                    vec3 blur4 = (n.rgb + s.rgb + w.rgb + e.rgb) * 0.25;
+                    c.rgb = clamp(c.rgb + (c.rgb - blur4) * uEffectAmount, 0.0, 1.0);
+                    return c;
+                }
+                if (uEffectMode == 10) {
+                    vec2 shift = vec2(uEffectAmount * uTexelSize.x, uEffectAmount * uTexelSize.y * 0.25);
+                    float r = $texFn(uTexture, clamp(uv + shift, 0.0, 1.0)).r;
+                    vec4 g = $texFn(uTexture, uv);
+                    float b = $texFn(uTexture, clamp(uv - shift, 0.0, 1.0)).b;
+                    return vec4(r, g.g, b, g.a);
+                }
+                if (uEffectMode == 11) {
+                    vec2 dir = uEffectDir * uTexelSize * max(uEffectAmount, 1.0) * 0.25;
+                    vec4 acc = vec4(0.0);
+                    for (int i = -4; i <= 4; i++) {
+                        acc += $texFn(uTexture, clamp(uv + dir * float(i), 0.0, 1.0));
+                    }
+                    return acc / 9.0;
+                }
+                if (uEffectMode == 12) {
+                    float amt = clamp(uEffectAmount, 0.05, 1.0);
+                    float row = floor(uv.y * 26.0);
+                    float n = hash12(vec2(row, floor(uTimeSec * 14.0)));
+                    float trig = step(1.0 - amt * 0.45, n);
+                    float jitter = (hash12(vec2(row * 3.1, floor(uTimeSec * 19.0))) - 0.5) * 0.08 * amt * trig;
+                    vec2 gUv = vec2(fract(uv.x + jitter), uv.y);
+                    float split = (0.008 + 0.015 * trig) * amt;
+                    float r = $texFn(uTexture, clamp(gUv + vec2(split, 0.0), 0.0, 1.0)).r;
+                    vec4 c = $texFn(uTexture, clamp(gUv, 0.0, 1.0));
+                    float b = $texFn(uTexture, clamp(gUv - vec2(split, 0.0), 0.0, 1.0)).b;
+                    return vec4(r, c.g, b, c.a);
+                }
+                if (uEffectMode == 13) {
+                    float amt = clamp(uEffectAmount, 0.1, 1.0);
+                    float wave = sin(uv.y * 45.0 + uTimeSec * 8.0) * 0.002 * amt;
+                    vec2 vUv = vec2(clamp(uv.x + wave, 0.0, 1.0), uv.y);
+                    float r = $texFn(uTexture, clamp(vUv + vec2(uTexelSize.x * 3.0 * amt, 0.0), 0.0, 1.0)).r;
+                    vec4 c = $texFn(uTexture, vUv);
+                    float b = $texFn(uTexture, clamp(vUv - vec2(uTexelSize.x * 3.0 * amt, 0.0), 0.0, 1.0)).b;
+                    float scan = 1.0 - (0.14 * amt * (0.5 + 0.5 * sin(uv.y * 280.0)));
+                    return vec4(vec3(r, c.g, b) * scan, c.a);
+                }
+                if (uEffectMode == 15) {
+                    vec2 p = vLocalCoord * 2.0 - 1.0;
+                    float r = length(p);
+                    float k = clamp(uEffectAmount, 0.05, 1.0) * 0.55;
+                    vec2 dist = p * (1.0 + k * r * r) / (1.0 + k);
+                    vec2 fUv = clamp(dist * 0.5 + 0.5, 0.0, 1.0);
+                    vec2 texShift = mix(uv, fUv, 0.9);
+                    return $texFn(uTexture, clamp(texShift, 0.0, 1.0));
+                }
+                if (uEffectMode == 16) {
+                    vec2 p = uv;
+                    p.x += sin(uv.y * 22.0 + uTimeSec * 4.5) * uEffectAmount * uTexelSize.x;
+                    p.y += cos(uv.x * 18.0 + uTimeSec * 3.5) * uEffectAmount * uTexelSize.y * 0.5;
+                    return $texFn(uTexture, clamp(p, 0.0, 1.0));
+                }
+                if (uEffectMode == 17) {
+                    vec2 p = uv - 0.5;
+                    float r = length(p);
+                    float a = atan(p.y, p.x) + uTimeSec * 0.35;
+                    float seg = 6.2831853 / max(uEffectAmount, 3.0);
+                    a = mod(a, seg);
+                    a = abs(a - seg * 0.5);
+                    vec2 kUv = vec2(cos(a), sin(a)) * r + 0.5;
+                    return $texFn(uTexture, clamp(kUv, 0.0, 1.0));
+                }
+                if (uEffectMode == 22) {
+                    if (uEffectAmount < 1.5) {
+                        vec2 mUv = vec2(uv.x < 0.5 ? uv.x : 1.0 - uv.x, uv.y);
+                        return $texFn(uTexture, mUv);
+                    } else {
+                        float panels = max(floor(uEffectAmount + 0.5), 2.0);
+                        vec2 sUv = vec2(uv.x, fract(uv.y * panels));
+                        return $texFn(uTexture, sUv);
+                    }
+                }
+                vec4 c = $texFn(uTexture, uv);
                 if (uEffectMode == 2 || uEffectMode == 3) {
                     vec2 step = uTexelSize * max(uEffectAmount, 2.0);
                     vec4 acc = c * 0.20;
-                    acc += texture2D(uTexture, clamp(uv + vec2(-step.x, -step.y), 0.0, 1.0)) * 0.10;
-                    acc += texture2D(uTexture, clamp(uv + vec2(0.0, -step.y), 0.0, 1.0)) * 0.10;
-                    acc += texture2D(uTexture, clamp(uv + vec2(step.x, -step.y), 0.0, 1.0)) * 0.10;
-                    acc += texture2D(uTexture, clamp(uv + vec2(-step.x, 0.0), 0.0, 1.0)) * 0.10;
-                    acc += texture2D(uTexture, clamp(uv + vec2(step.x, 0.0), 0.0, 1.0)) * 0.10;
-                    acc += texture2D(uTexture, clamp(uv + vec2(-step.x, step.y), 0.0, 1.0)) * 0.10;
-                    acc += texture2D(uTexture, clamp(uv + vec2(0.0, step.y), 0.0, 1.0)) * 0.10;
-                    acc += texture2D(uTexture, clamp(uv + vec2(step.x, step.y), 0.0, 1.0)) * 0.10;
+                    acc += $texFn(uTexture, clamp(uv + vec2(-step.x, -step.y), 0.0, 1.0)) * 0.10;
+                    acc += $texFn(uTexture, clamp(uv + vec2(0.0, -step.y), 0.0, 1.0)) * 0.10;
+                    acc += $texFn(uTexture, clamp(uv + vec2(step.x, -step.y), 0.0, 1.0)) * 0.10;
+                    acc += $texFn(uTexture, clamp(uv + vec2(-step.x, 0.0), 0.0, 1.0)) * 0.10;
+                    acc += $texFn(uTexture, clamp(uv + vec2(step.x, 0.0), 0.0, 1.0)) * 0.10;
+                    acc += $texFn(uTexture, clamp(uv + vec2(-step.x, step.y), 0.0, 1.0)) * 0.10;
+                    acc += $texFn(uTexture, clamp(uv + vec2(0.0, step.y), 0.0, 1.0)) * 0.10;
+                    acc += $texFn(uTexture, clamp(uv + vec2(step.x, step.y), 0.0, 1.0)) * 0.10;
                     if (uEffectMode == 2) {
                         c = mix(c, acc, 0.78);
                     } else {
@@ -147,8 +456,11 @@ internal object GpuShaders {
             }
 
             void main() {
-                if (vScreenX > uWipeProg) discard;
+                if (vScreenUv.x > uWipeProg) discard;
                 vec4 col = sampleBase(vTexCoord);
+                if (uKeyMode != 0) {
+                    col = applyChromaLumaKey(col);
+                }
                 if (uHasColorMatrix != 0) {
                     vec4 mapped = uColorMatrix * vec4(col.rgb, 1.0) + uColorOffset;
                     col.rgb = clamp(mapped.rgb, 0.0, 1.0);
@@ -163,25 +475,50 @@ internal object GpuShaders {
                     col.rgb *= (1.0 - vig);
                 } else if (uEffectMode == 5) {
                     col.rgb = mix(col.rgb, uTintColor.rgb, uTintColor.a);
+                } else if (uEffectMode == 14) {
+                    float grain = (hash12(vLocalCoord * 640.0 + vec2(uTimeSec * 37.0)) - 0.5) * uEffectAmount;
+                    col.rgb = clamp(col.rgb + vec3(grain), 0.0, 1.0);
+                } else if (uEffectMode == 18) {
+                    float lv = max(uEffectAmount, 2.0);
+                    col.rgb = floor(col.rgb * lv + 0.5) / lv;
+                } else if (uEffectMode == 19) {
+                    col.rgb = mix(col.rgb, 1.0 - col.rgb, clamp(uEffectAmount, 0.0, 1.0));
+                } else if (uEffectMode == 20) {
+                    float sz = max(uEffectAmount, 4.0);
+                    vec2 cell = fract(vLocalCoord * (1.0 / (sz * max(uTexelSize.x, 0.001)))) - 0.5;
+                    float luma = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+                    float dotMask = smoothstep(luma * 0.7 + 0.05, luma * 0.7 - 0.05, length(cell));
+                    col.rgb = mix(vec3(0.08), col.rgb * 1.15, dotMask);
+                } else if (uEffectMode == 21) {
+                    vec3 rb = hsv2rgb(vec3(fract(vLocalCoord.x * 0.7 + vLocalCoord.y * 0.3 + uTimeSec * 0.35), 0.85, 1.0));
+                    col.rgb = mix(col.rgb, col.rgb * rb * 1.25, clamp(uEffectAmount, 0.0, 1.0) * 0.65);
                 }
                 if (uFlashColor.a > 0.001) {
                     col.rgb = mix(col.rgb, uFlashColor.rgb, uFlashColor.a);
                 }
                 float a = col.a * uOpacity * maskAlpha();
                 if (a <= 0.001) discard;
-                gl_FragColor = vec4(col.rgb, a);
+                if (uBlendMode > 0) {
+                    vec4 dst = $texFn(uBackdropTex, clamp(vScreenUv, 0.0, 1.0));
+                    vec3 blended = applyBlendOp(dst.rgb, col.rgb, uBlendMode);
+                    $fragOut = vec4(mix(dst.rgb, blended, a), max(dst.a, a));
+                } else {
+                    $fragOut = vec4(col.rgb, a);
+                }
             }
-        """
+        """.trimIndent()
     }
 
-    class Program(val external: Boolean) {
+    class Program(val external: Boolean, val es3Requested: Boolean) {
         val id: Int
+        val usesEs3: Boolean
         val aPos: Int
         val aTexCoord: Int
         val uMvpMatrix: Int
         val uTexMatrix: Int
         val uCropRect: Int
         val uTexture: Int
+        val uBackdropTex: Int
         val uOpacity: Int
         val uWipeProg: Int
         val uColorMatrix: Int
@@ -191,35 +528,63 @@ internal object GpuShaders {
         val uLutSize: Int
         val uLutMix: Int
         val uMaskShape: Int
-        val uMaskSize: Int
-        val uMaskInvert: Int
+        val uMaskRect: Int
+        val uMaskExtra: Int
+        val uKeyMode: Int
+        val uKeyColor: Int
+        val uKeyParams: Int
         val uEffectMode: Int
         val uEffectAmount: Int
+        val uEffectDir: Int
+        val uEffectParams: Int
+        val uTimeSec: Int
+        val uBlendMode: Int
         val uTexelSize: Int
         val uTintColor: Int
         val uFlashColor: Int
 
         init {
-            id = linkProgram(VERTEX_SHADER, fragmentShader(external))
+            var compiledEs3 = es3Requested
+            val progId = if (es3Requested) {
+                try {
+                    linkProgram(vertexShader(es3 = true), fragmentShader(external = external, es3 = true))
+                } catch (t: Throwable) {
+                    PerfLog.w("Shaders", "ES3 shader compile failed (external=$external), falling back to ES2", t)
+                    compiledEs3 = false
+                    linkProgram(vertexShader(es3 = false), fragmentShader(external = external, es3 = false))
+                }
+            } else {
+                linkProgram(vertexShader(es3 = false), fragmentShader(external = external, es3 = false))
+            }
+            id = progId
+            usesEs3 = compiledEs3
             aPos = GLES20.glGetAttribLocation(id, "aPos")
             aTexCoord = GLES20.glGetAttribLocation(id, "aTexCoord")
             uMvpMatrix = GLES20.glGetUniformLocation(id, "uMvpMatrix")
             uTexMatrix = GLES20.glGetUniformLocation(id, "uTexMatrix")
             uCropRect = GLES20.glGetUniformLocation(id, "uCropRect")
             uTexture = GLES20.glGetUniformLocation(id, "uTexture")
+            uBackdropTex = GLES20.glGetUniformLocation(id, "uBackdropTex")
             uOpacity = GLES20.glGetUniformLocation(id, "uOpacity")
             uWipeProg = GLES20.glGetUniformLocation(id, "uWipeProg")
             uColorMatrix = GLES20.glGetUniformLocation(id, "uColorMatrix")
             uColorOffset = GLES20.glGetUniformLocation(id, "uColorOffset")
             uHasColorMatrix = GLES20.glGetUniformLocation(id, "uHasColorMatrix")
-            uLutTex = GLES20.glGetUniformLocation(id, "uLutTex")
+            uLutTex = GLES20.glGetUniformLocation(id, if (usesEs3) "uLutTex3D" else "uLutTex2D")
             uLutSize = GLES20.glGetUniformLocation(id, "uLutSize")
             uLutMix = GLES20.glGetUniformLocation(id, "uLutMix")
             uMaskShape = GLES20.glGetUniformLocation(id, "uMaskShape")
-            uMaskSize = GLES20.glGetUniformLocation(id, "uMaskSize")
-            uMaskInvert = GLES20.glGetUniformLocation(id, "uMaskInvert")
+            uMaskRect = GLES20.glGetUniformLocation(id, "uMaskRect")
+            uMaskExtra = GLES20.glGetUniformLocation(id, "uMaskExtra")
+            uKeyMode = GLES20.glGetUniformLocation(id, "uKeyMode")
+            uKeyColor = GLES20.glGetUniformLocation(id, "uKeyColor")
+            uKeyParams = GLES20.glGetUniformLocation(id, "uKeyParams")
             uEffectMode = GLES20.glGetUniformLocation(id, "uEffectMode")
             uEffectAmount = GLES20.glGetUniformLocation(id, "uEffectAmount")
+            uEffectDir = GLES20.glGetUniformLocation(id, "uEffectDir")
+            uEffectParams = GLES20.glGetUniformLocation(id, "uEffectParams")
+            uTimeSec = GLES20.glGetUniformLocation(id, "uTimeSec")
+            uBlendMode = GLES20.glGetUniformLocation(id, "uBlendMode")
             uTexelSize = GLES20.glGetUniformLocation(id, "uTexelSize")
             uTintColor = GLES20.glGetUniformLocation(id, "uTintColor")
             uFlashColor = GLES20.glGetUniformLocation(id, "uFlashColor")
@@ -265,7 +630,41 @@ internal object GpuShaders {
         return texId
     }
 
-    fun uploadLutTexture(lut: CubeLut): Int {
+    /** Uploads a `.cube` LUT as a native OpenGL ES 3.0 `GL_TEXTURE_3D` for hardware trilinear filtering. */
+    fun uploadLutTexture3D(lut: CubeLut): Int {
+        val n = lut.size
+        val buf = ByteBuffer.allocateDirect(n * n * n * 4)
+        for (b in 0 until n) {
+            for (g in 0 until n) {
+                for (r in 0 until n) {
+                    val idx = ((b * n + g) * n + r) * 3
+                    buf.put((lut.data[idx].coerceIn(0f, 1f) * 255f).roundToInt().toByte())
+                    buf.put((lut.data[idx + 1].coerceIn(0f, 1f) * 255f).roundToInt().toByte())
+                    buf.put((lut.data[idx + 2].coerceIn(0f, 1f) * 255f).roundToInt().toByte())
+                    buf.put(255.toByte())
+                }
+            }
+        }
+        buf.position(0)
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, ids[0])
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGBA8,
+            n, n, n, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf,
+        )
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+        return ids[0]
+    }
+
+    /** ES 2.0 fallback: packs `.cube` LUT into a 2D atlas texture. */
+    fun uploadLutTexture2D(lut: CubeLut): Int {
         val n = lut.size
         val w = n * n
         val h = n
@@ -297,7 +696,6 @@ internal object GpuShaders {
     /** Converts an Android row-major 5x4 [ColorMatrix] to GL column-major 4x4 matrix + normalized offset. */
     fun colorMatrixToGl(cm: ColorMatrix): Pair<FloatArray, FloatArray> {
         val a = cm.array
-        // Column-major 4x4 for mat4 * vec4(r, g, b, 1)
         val mat = floatArrayOf(
             a[0], a[5], a[10], 0f,
             a[1], a[6], a[11], 0f,
@@ -306,15 +704,6 @@ internal object GpuShaders {
         )
         val offset = floatArrayOf(a[4] / 255f, a[9] / 255f, a[14] / 255f, 0f)
         return mat to offset
-    }
-
-    fun applyBlendMode(name: String) {
-        when (name.lowercase()) {
-            "multiply" -> GLES20.glBlendFunc(GLES20.GL_DST_COLOR, GLES20.GL_ONE_MINUS_SRC_ALPHA)
-            "screen" -> GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_COLOR)
-            "add" -> GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE)
-            else -> GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
-        }
     }
 
     private fun compileShader(type: Int, src: String): Int {

@@ -7,6 +7,9 @@ lifecycle = "2.9.4"
 activityCompose = "1.11.0"
 kotlinxCoroutines = "1.10.2"
 junit = "4.13.2"
+androidsvg = "1.4"
+lottie = "6.7.1"
+filament = "1.70.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -19,6 +22,10 @@ androidx-compose-ui-graphics = { group = "androidx.compose.ui", name = "ui-graph
 androidx-compose-foundation = { group = "androidx.compose.foundation", name = "foundation" }
 androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "kotlinxCoroutines" }
+androidsvg = { group = "com.caverock", name = "androidsvg-aar", version.ref = "androidsvg" }
+lottie = { group = "com.airbnb.android", name = "lottie", version.ref = "lottie" }
+filament-android = { group = "com.google.android.filament", name = "filament-android", version.ref = "filament" }
+filament-gltfio = { group = "com.google.android.filament", name = "gltfio-android", version.ref = "filament" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

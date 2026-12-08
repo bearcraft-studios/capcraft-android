@@ -67,11 +67,11 @@ internal object ExportEngine {
             val totalUs = view.durationUs
             val frameStepUs = 1_000_000L / fps
             val frameCount = ((totalUs + frameStepUs - 1) / frameStepUs).coerceAtLeast(1L)
-            val sampleRate = 44100
-            val mix = PlaybackEngine.renderMixForExport(doc, totalUs, sampleRate)
+            val sampleRate = PlaybackEngine.SAMPLE_RATE
+            val hasAudio = PlaybackEngine.openStereoExportMixer(doc, totalUs, sampleRate)?.also { it.close() } != null
 
             val tExport0 = android.os.SystemClock.uptimeMillis()
-            PerfLog.i("Export", "start ${w}x${h}@${fps}fps hevc=${settings.hevc} br=${bitrate / 1000}kbps dur=${totalUs / 1000}ms audio=${mix != null}")
+            PerfLog.i("Export", "start ${w}x${h}@${fps}fps hevc=${settings.hevc} br=${bitrate / 1000}kbps dur=${totalUs / 1000}ms stereo48k=$hasAudio")
             try {
                 val gpuSucceeded = try {
                     runVideoExportPass(
@@ -87,7 +87,7 @@ internal object ExportEngine {
                         frameStepUs = frameStepUs,
                         frameCount = frameCount,
                         sampleRate = sampleRate,
-                        mix = mix,
+                        hasAudioSource = hasAudio,
                         listener = listener,
                     )
                 } catch (gpuErr: Throwable) {
@@ -117,7 +117,7 @@ internal object ExportEngine {
                         frameStepUs = frameStepUs,
                         frameCount = frameCount,
                         sampleRate = sampleRate,
-                        mix = mix,
+                        hasAudioSource = hasAudio,
                         listener = listener,
                     )
                     if (cpuOk) {
@@ -156,13 +156,14 @@ internal object ExportEngine {
         frameStepUs: Long,
         frameCount: Long,
         sampleRate: Int,
-        mix: FloatArray?,
+        hasAudioSource: Boolean,
         listener: ExportListener,
     ): Boolean {
         var muxer: MediaMuxer? = null
         var vCodec: MediaCodec? = null
         var aCodec: MediaCodec? = null
         var gpuSurface: GpuExportSurface? = null
+        var audioMixer: PlaybackEngine.StereoExportMixer? = null
         try {
             val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
             val vFmt = MediaFormat.createVideoFormat(mime, w, h).apply {
@@ -191,12 +192,13 @@ internal object ExportEngine {
                 gpuSurface = GpuExportSurface(surface, max(w, h)).apply { init() }
             }
 
-            var hasAudioTrack = mix != null
+            audioMixer = if (hasAudioSource) PlaybackEngine.openStereoExportMixer(doc, totalUs, sampleRate) else null
+            var hasAudioTrack = audioMixer != null
             if (hasAudioTrack) {
                 runCatching {
-                    val aFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
+                    val aFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 2).apply {
                         setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                        setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                        setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
                         setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
                     }
                     aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
@@ -206,6 +208,8 @@ internal object ExportEngine {
                 }.onFailure {
                     aCodec = null
                     hasAudioTrack = false
+                    audioMixer?.close()
+                    audioMixer = null
                 }
             }
 
@@ -269,31 +273,30 @@ internal object ExportEngine {
             }
             drainVideo(true)
 
-            if (hasAudioTrack && aCodec != null && mix != null) {
+            if (hasAudioTrack && aCodec != null && audioMixer != null) {
                 val ac = aCodec!!
+                val mixer = audioMixer!!
                 val aInfo = MediaCodec.BufferInfo()
-                var offset = 0
                 var inputDone = false
                 var outputDone = false
-                val samplesPerBuf = 1024
+                val maxFramesPerBuf = 1024
+                val chunkShorts = ShortArray(maxFramesPerBuf * 2)
                 while (!outputDone && !cancelled.get()) {
                     if (!inputDone) {
                         val inIdx = ac.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
                             val ib = ac.getInputBuffer(inIdx)!!
                             ib.clear()
-                            if (offset >= mix.size) {
-                                ac.queueInputBuffer(inIdx, 0, 0, (offset * 1_000_000L) / sampleRate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            val capFrames = min(maxFramesPerBuf, ib.remaining() / 4).coerceAtLeast(1)
+                            val ptsUs = mixer.currentPtsUs()
+                            val readFrames = mixer.readNextStereoChunk(chunkShorts, capFrames)
+                            if (readFrames <= 0) {
+                                ac.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputDone = true
                             } else {
-                                val count = min(samplesPerBuf, min(mix.size - offset, ib.remaining() / 2))
                                 val sb = ib.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                                for (k in 0 until count) {
-                                    sb.put((mix[offset + k].coerceIn(-1f, 1f) * 32767f).roundToInt().toShort())
-                                }
-                                val ptsUs = (offset * 1_000_000L) / sampleRate
-                                offset += count
-                                ac.queueInputBuffer(inIdx, 0, count * 2, ptsUs, 0)
+                                sb.put(chunkShorts, 0, readFrames * 2)
+                                ac.queueInputBuffer(inIdx, 0, readFrames * 4, ptsUs, 0)
                             }
                         }
                     }
@@ -321,6 +324,7 @@ internal object ExportEngine {
             if (muxerStarted) muxer.stop()
             return true
         } finally {
+            runCatching { audioMixer?.close() }
             runCatching { gpuSurface?.release() }
             runCatching { vCodec?.stop(); vCodec?.release() }
             runCatching { aCodec?.stop(); aCodec?.release() }

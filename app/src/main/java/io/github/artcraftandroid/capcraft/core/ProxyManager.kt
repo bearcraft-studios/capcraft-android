@@ -51,11 +51,17 @@ internal object ProxyManager {
     private val cbHandler = Handler(cbThread.looper)
 
     @Volatile private var workerStarted = false
+    @Volatile private var lastInteractionMs = 0L
+
+    fun notifyUserActivity() {
+        lastInteractionMs = SystemClock.uptimeMillis()
+    }
 
     fun shouldProxy(width: Int, height: Int, fps: Int): Boolean {
         if (width <= 0 || height <= 0) return false
+        val thresholdFps = AutoAdaptiveGovernor.budgets().proxy.heavyFpsThreshold
         val pixels = width.toLong() * height.toLong()
-        return (pixels >= 1920L * 1080L && fps >= 45) || pixels > 1920L * 1080L
+        return (pixels >= 1920L * 1080L && fps >= thresholdFps) || pixels > 1920L * 1080L
     }
 
     /**
@@ -77,6 +83,7 @@ internal object ProxyManager {
 
     fun enqueueIfHeavy(path: String, width: Int, height: Int, fps: Int) {
         if (PlaybackEngine.isPlaying() || ExportEngine.isRunning()) return
+        if (AutoAdaptiveGovernor.shouldPauseBackgroundWorkers()) return
         if (!shouldProxy(width, height, fps)) return
         if (path in failedPaths) return
         val target = proxyFileFor(path) ?: return
@@ -110,10 +117,10 @@ internal object ProxyManager {
                         continue
                     }
                     val ok = buildProxy(req, target)
-                    if (!ok && (ExportEngine.isRunning() || PlaybackEngine.isPlaying())) {
-                        // Interrupted because user started playing or exporting; allow re-queueing once idle
+                    if (!ok && (ExportEngine.isRunning() || PlaybackEngine.isPlaying() || AutoAdaptiveGovernor.shouldPauseBackgroundWorkers())) {
+                        // Interrupted because user started playing/exporting or device thermal throttled; allow re-queueing once idle
                         inFlightOrDone.remove(req.path)
-                        Thread.sleep(500L)
+                        Thread.sleep(1000L)
                     }
                 }
             }
@@ -125,7 +132,8 @@ internal object ProxyManager {
         val src = File(sourcePath)
         if (!src.exists()) return null
         val dir = File(EngineEnv.cacheDir, "proxies").apply { mkdirs() }
-        val sig = "$sourcePath|${src.length()}|${src.lastModified()}"
+        val shortSide = AutoAdaptiveGovernor.budgets().proxy.targetShortSide
+        val sig = "$sourcePath|${src.length()}|${src.lastModified()}|${shortSide}p"
         val digest = MessageDigest.getInstance("SHA-1").digest(sig.toByteArray())
         val hex = digest.joinToString("") { "%02x".format(it) }.take(20)
         return File(dir, "proxy-$hex.mp4")
@@ -150,12 +158,16 @@ internal object ProxyManager {
         var oesTexId = 0
 
         try {
-            // Wait until user is idle/paused for ~800ms before claiming hardware codecs
-            while (PlaybackEngine.isPlaying() || ExportEngine.isRunning()) {
+            // Wait until user is idle/paused and thermals are safe before claiming hardware codecs
+            if (PlaybackEngine.isPlaying() || ExportEngine.isRunning() || AutoAdaptiveGovernor.shouldPauseBackgroundWorkers()) {
                 return false
             }
-            Thread.sleep(800L)
-            if (PlaybackEngine.isPlaying() || ExportEngine.isRunning()) {
+            Thread.sleep(1500L)
+            if (PlaybackEngine.isPlaying() ||
+                ExportEngine.isRunning() ||
+                AutoAdaptiveGovernor.shouldPauseBackgroundWorkers() ||
+                SystemClock.uptimeMillis() - lastInteractionMs < 1200L
+            ) {
                 return false
             }
 
@@ -185,18 +197,19 @@ internal object ProxyManager {
             val orientedW = if (rot == 90 || rot == 270) rawH else rawW
             val orientedH = if (rot == 90 || rot == 270) rawW else rawH
 
-            // Target 540p on short side (max 960 on long side), always even
+            val proxy = AutoAdaptiveGovernor.budgets().proxy
             val shortSide = min(orientedW, orientedH).coerceAtLeast(2)
             val longSide = max(orientedW, orientedH).coerceAtLeast(2)
-            val scale = min(540.0 / shortSide, 960.0 / longSide).coerceAtMost(1.0)
+            val scale = min(proxy.targetShortSide.toDouble() / shortSide, proxy.targetLongSide.toDouble() / longSide).coerceAtMost(1.0)
             val outW = ((orientedW * scale).roundToInt().coerceAtLeast(2) / 2) * 2
             val outH = ((orientedH * scale).roundToInt().coerceAtLeast(2) / 2) * 2
-            val targetFps = 30
+            val targetFps = proxy.targetFps
+            val targetBitrate = proxy.bitrateBps
             val stepUs = 1_000_000L / targetFps
 
             val encFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
@@ -249,7 +262,7 @@ internal object ProxyManager {
             dec.start()
             decoder = dec
 
-            val p = GpuShaders.Program(external = true)
+            val p = GpuShaders.Program(external = true, es3Requested = false)
             prog = p
             val (posBuf, uvBuf) = GpuShaders.createQuadBuffers()
             val projMatrix = FloatArray(16)
@@ -308,7 +321,7 @@ internal object ProxyManager {
             }
 
             while (!decOutDone) {
-                if (ExportEngine.isRunning() || PlaybackEngine.isPlaying()) {
+                if (ExportEngine.isRunning() || PlaybackEngine.isPlaying() || AutoAdaptiveGovernor.shouldPauseBackgroundWorkers()) {
                     PerfLog.i("Proxy", "yielded '${req.path.substringAfterLast('/')}' (${encodedFrames}f encoded so far)")
                     tmpFile.delete()
                     return false
@@ -360,6 +373,8 @@ internal object ProxyManager {
                             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
                             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
                             GLES20.glUniform1i(p.uTexture, 0)
+                            GLES20.glUniform1i(p.uLutTex, 1)
+                            GLES20.glUniform1i(p.uBackdropTex, 2)
                             GLES20.glUniform1f(p.uOpacity, 1f)
                             GLES20.glUniform1f(p.uWipeProg, 1.1f)
                             GLES20.glUniform1i(p.uHasColorMatrix, 0)
@@ -368,10 +383,17 @@ internal object ProxyManager {
                             GLES20.glUniform1f(p.uLutMix, 0f)
                             GLES20.glUniform1f(p.uLutSize, 2f)
                             GLES20.glUniform1i(p.uMaskShape, -1)
-                            GLES20.glUniform1f(p.uMaskSize, 1f)
-                            GLES20.glUniform1i(p.uMaskInvert, 0)
+                            GLES20.glUniform4fv(p.uMaskRect, 1, zero4, 0)
+                            GLES20.glUniform4fv(p.uMaskExtra, 1, zero4, 0)
+                            GLES20.glUniform1i(p.uKeyMode, 0)
+                            GLES20.glUniform4fv(p.uKeyColor, 1, zero4, 0)
+                            GLES20.glUniform4fv(p.uKeyParams, 1, zero4, 0)
                             GLES20.glUniform1i(p.uEffectMode, 0)
                             GLES20.glUniform1f(p.uEffectAmount, 0f)
+                            GLES20.glUniform2f(p.uEffectDir, 1f, 0f)
+                            GLES20.glUniform4fv(p.uEffectParams, 1, zero4, 0)
+                            GLES20.glUniform1f(p.uTimeSec, 0f)
+                            GLES20.glUniform1i(p.uBlendMode, 0)
                             GLES20.glUniform2f(p.uTexelSize, 1f / outW, 1f / outH)
                             GLES20.glUniform4fv(p.uTintColor, 1, zero4, 0)
                             GLES20.glUniform4fv(p.uFlashColor, 1, zero4, 0)

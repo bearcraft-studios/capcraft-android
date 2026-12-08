@@ -107,6 +107,39 @@ internal object FrameCompositor {
                     }
                     "shape" -> drawShapeClip(canvas, clip, atNorm, w, h)
                     "text" -> drawTextClip(canvas, clip, atNorm, time - start, w, h, fontsMap)
+                    "svg", "lottie", "model3d", "threejs" -> {
+                        val localSec = time - start
+                        val boxDim = (min(w, h) * 0.72).roundToInt().coerceIn(96, 1080)
+                        val srcBmp = when (kind) {
+                            "svg" -> {
+                                val c = clip.optJSONObject("svg") ?: JSONObject()
+                                VectorAnimationEngine.renderSvgBitmap(
+                                    sourceKey = c.optString("source").ifBlank { "svg.hud_frame" },
+                                    targetSize = boxDim,
+                                    localTimeSec = localSec,
+                                    animMode = c.optString("anim", "none"),
+                                    tintColorHex = c.optString("tint"),
+                                    speed = c.optDouble("speed", 1.0),
+                                )
+                            }
+                            "lottie" -> {
+                                val c = clip.optJSONObject("lottie") ?: JSONObject()
+                                VectorAnimationEngine.renderLottieBitmap(
+                                    sourceKey = c.optString("source").ifBlank { "lottie.pulse_ring" },
+                                    targetSize = boxDim,
+                                    localTimeSec = localSec,
+                                    speed = c.optDouble("speed", 1.0),
+                                    loop = c.optBoolean("loop", true),
+                                    reverse = c.optBoolean("reverse", false),
+                                    tintColorHex = c.optString("tint"),
+                                    exactMode = true,
+                                )
+                            }
+                            "model3d" -> Filament3DEngine.renderClipBitmap(clip, localSec, boxDim, exactMode = true, scrubFast = false)
+                            else -> ThreeJsBridgeEngine.renderClipBitmap(clip, localSec, boxDim, exactMode = true, scrubFast = false)
+                        }
+                        if (srcBmp != null) drawVisualClip(canvas, clip, srcBmp, atNorm, localSec, dur, w, h)
+                    }
                 }
             }
 
@@ -302,6 +335,7 @@ internal object FrameCompositor {
             canvas.clipRect(0f, 0f, canvasW * wipeProg, canvasH.toFloat())
         }
         canvas.translate(cx, cy)
+        apply25DCanvasTransform(canvas, clip, atNorm, canvasW, canvasH)
         if (rot != 0f) canvas.rotate(rot)
         canvas.scale(if (flipH) -1f else 1f, if (flipV) -1f else 1f)
 
@@ -562,21 +596,29 @@ internal object FrameCompositor {
         }
     }
 
-    internal fun drawShapeClip(canvas: Canvas, clip: JSONObject, atNorm: Double, canvasW: Int, canvasH: Int) {
+    internal fun drawShapeClip(
+        canvas: Canvas,
+        clip: JSONObject,
+        atNorm: Double,
+        canvasW: Int,
+        canvasH: Int,
+        identityTransform: Boolean = false,
+    ) {
         val shape = clip.optJSONObject("shape") ?: return
-        val scale = TimelineEngine.valueAt(clip, "scale", atNorm).toFloat()
-        val ox = TimelineEngine.valueAt(clip, "offsetX", atNorm).toFloat()
-        val oy = TimelineEngine.valueAt(clip, "offsetY", atNorm).toFloat()
-        val rot = TimelineEngine.valueAt(clip, "rotation", atNorm).toFloat()
-        val opacity = TimelineEngine.valueAt(clip, "opacity", atNorm).toFloat().coerceIn(0f, 1f)
+        val scale = if (identityTransform) 1f else TimelineEngine.valueAt(clip, "scale", atNorm).toFloat()
+        val ox = if (identityTransform) 0f else TimelineEngine.valueAt(clip, "offsetX", atNorm).toFloat()
+        val oy = if (identityTransform) 0f else TimelineEngine.valueAt(clip, "offsetY", atNorm).toFloat()
+        val rot = if (identityTransform) 0f else TimelineEngine.valueAt(clip, "rotation", atNorm).toFloat()
+        val opacity = if (identityTransform) 1f else TimelineEngine.valueAt(clip, "opacity", atNorm).toFloat().coerceIn(0f, 1f)
         val sizeFrac = shape.optDouble("size", 0.25).toFloat().coerceAtLeast(0.02f)
         val base = min(canvasW, canvasH) * sizeFrac * scale
-        val hw = base * 0.5f * clip.optDouble("stretchX", 1.0).toFloat()
-        val hh = base * 0.5f * clip.optDouble("stretchY", 1.0).toFloat()
+        val hw = base * 0.5f * if (identityTransform) 1f else clip.optDouble("stretchX", 1.0).toFloat()
+        val hh = base * 0.5f * if (identityTransform) 1f else clip.optDouble("stretchY", 1.0).toFloat()
         val kind = shape.optString("kind", "rect").lowercase()
 
         canvas.save()
         canvas.translate((0.5f + ox) * canvasW, (0.5f + oy) * canvasH)
+        if (!identityTransform) apply25DCanvasTransform(canvas, clip, atNorm, canvasW, canvasH)
         if (rot != 0f) canvas.rotate(rot)
 
         val fillHex = shape.optString("fill")
@@ -645,15 +687,16 @@ internal object FrameCompositor {
         canvasW: Int,
         canvasH: Int,
         fonts: Map<String, Typeface>,
+        identityTransform: Boolean = false,
     ) {
         val t = clip.optJSONObject("text") ?: return
         val content = t.optString("content")
         if (content.isBlank()) return
-        val scale = TimelineEngine.valueAt(clip, "scale", atNorm).toFloat()
-        val ox = TimelineEngine.valueAt(clip, "offsetX", atNorm).toFloat()
-        val oy = TimelineEngine.valueAt(clip, "offsetY", atNorm).toFloat()
-        val rot = TimelineEngine.valueAt(clip, "rotation", atNorm).toFloat()
-        val opacity = TimelineEngine.valueAt(clip, "opacity", atNorm).toFloat().coerceIn(0f, 1f)
+        val scale = if (identityTransform) 1f else TimelineEngine.valueAt(clip, "scale", atNorm).toFloat()
+        val ox = if (identityTransform) 0f else TimelineEngine.valueAt(clip, "offsetX", atNorm).toFloat()
+        val oy = if (identityTransform) 0f else TimelineEngine.valueAt(clip, "offsetY", atNorm).toFloat()
+        val rot = if (identityTransform) 0f else TimelineEngine.valueAt(clip, "rotation", atNorm).toFloat()
+        val opacity = if (identityTransform) 1f else TimelineEngine.valueAt(clip, "opacity", atNorm).toFloat().coerceIn(0f, 1f)
 
         val tp = buildTextPaint(t, canvasW, canvasH, fonts)
         val maxW = (canvasW * 0.88f).roundToInt().coerceAtLeast(48)
@@ -676,6 +719,7 @@ internal object FrameCompositor {
 
         canvas.save()
         canvas.translate((0.5f + ox) * canvasW, (0.5f + oy) * canvasH)
+        if (!identityTransform) apply25DCanvasTransform(canvas, clip, atNorm, canvasW, canvasH)
         if (rot != 0f) canvas.rotate(rot)
         canvas.scale(scale, scale)
 
@@ -805,6 +849,10 @@ internal object FrameCompositor {
                     val size = min(frameW, frameH) * s.optDouble("size", 0.25) * scale
                     (size * c.optDouble("stretchX", 1.0)) to (size * c.optDouble("stretchY", 1.0))
                 }
+                "svg", "lottie", "model3d", "threejs" -> {
+                    val base = min(frameW, frameH) * scale
+                    (base * c.optDouble("stretchX", 1.0)) to (base * c.optDouble("stretchY", 1.0))
+                }
                 else -> continue
             }
 
@@ -911,5 +959,22 @@ internal object FrameCompositor {
     internal fun parseColor(raw: String, fallback: Int): Int {
         if (raw.isBlank()) return fallback
         return runCatching { Color.parseColor(raw.trim()) }.getOrDefault(fallback)
+    }
+
+    private fun apply25DCanvasTransform(canvas: Canvas, clip: JSONObject, atNorm: Double, canvasW: Int, canvasH: Int) {
+        val rx = TimelineEngine.valueAt(clip, "rotateX", atNorm).toFloat()
+        val ry = TimelineEngine.valueAt(clip, "rotateY", atNorm).toFloat()
+        val zOff = TimelineEngine.valueAt(clip, "zOffset", atNorm).toFloat()
+        if (kotlin.math.abs(rx) < 0.05f && kotlin.math.abs(ry) < 0.05f && kotlin.math.abs(zOff) < 0.001f) return
+        val cam = android.graphics.Camera()
+        val mat = Matrix()
+        cam.save()
+        cam.setLocation(0f, 0f, -max(canvasW, canvasH).coerceAtLeast(360) * 0.025f)
+        if (zOff != 0f) cam.translate(0f, 0f, -zOff * min(canvasW, canvasH) * 0.45f)
+        if (rx != 0f) cam.rotateX(rx)
+        if (ry != 0f) cam.rotateY(ry)
+        cam.getMatrix(mat)
+        cam.restore()
+        canvas.concat(mat)
     }
 }

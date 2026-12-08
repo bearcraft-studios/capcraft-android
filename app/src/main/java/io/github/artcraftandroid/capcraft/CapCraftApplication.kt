@@ -32,8 +32,8 @@ class CapCraftApplication : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && engineLoaded) {
-            scope.launch { runCatching { trimMemory() } }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE && engineLoaded) {
+            scope.launch { runCatching { trimMemory(level) } }
         }
     }
 }

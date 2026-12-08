@@ -54,38 +54,68 @@ internal object MediaTools {
     fun cancelSmartStrokes() = strokesCancelled.set(true)
 
     fun detectBeats(path: String, project: String, fromUs: Long, toUs: Long, dense: Boolean): List<Long> {
-        val sampleRate = 11025
-        val (pcm, rate) = MediaProbe.decodeMonoPcm(path, sampleRate, maxSeconds = 240)
-        if (pcm.isEmpty()) return emptyList()
-        val startIdx = ((fromUs.coerceAtLeast(0L) / 1_000_000.0) * rate).toInt().coerceIn(0, pcm.size - 1)
-        val endIdx = if (toUs > fromUs) ((toUs / 1_000_000.0) * rate).toInt().coerceIn(startIdx + 1, pcm.size) else pcm.size
-        val hop = (rate / 50).coerceAtLeast(1) // 20ms frames
-        val energies = ArrayList<Pair<Long, Double>>()
-        var i = startIdx
-        while (i + hop <= endIdx) {
-            var sumSq = 0.0
-            for (k in i until i + hop) {
-                val s = pcm[k].toDouble()
-                sumSq += s * s
-            }
-            val rms = sqrt(sumSq / hop)
-            val tUs = (i.toDouble() / rate * 1_000_000.0).toLong()
-            energies.add(tUs to rms)
-            i += hop
+        val sampleRate = 16000
+        val probedDurUs = runCatching { MediaProbe.probe(path).durationUs }.getOrDefault(0L)
+        val endUs = when {
+            toUs > fromUs -> toUs
+            probedDurUs > fromUs -> probedDurUs
+            else -> fromUs + 600_000_000L
         }
-        if (energies.size < 6) return emptyList()
-        val minSpacingUs = if (dense) 220_000L else 420_000L
+        val startFrame = ((fromUs.coerceAtLeast(0L) / 1_000_000.0) * sampleRate).toLong()
+        val endFrame = ((endUs / 1_000_000.0) * sampleRate).toLong().coerceAtLeast(startFrame + sampleRate)
+        val hop = sampleRate / 50 // 20ms onset frames
+
+        val fluxFrames = ArrayList<Pair<Long, Double>>()
+        val src = StreamingAudioSource(path, sampleRate = sampleRate, ringSeconds = 4)
+        try {
+            val lr = FloatArray(2)
+            var lp = 0.0
+            val lpAlpha = 2.0 * PI * 180.0 / sampleRate
+            var prevLow = 0.0
+            var prevFull = 0.0
+            var f = startFrame
+            while (f + hop <= endFrame) {
+                var sumLowSq = 0.0
+                var sumFullSq = 0.0
+                var readAny = false
+                for (k in 0 until hop) {
+                    if (!src.readInterpolated((f + k).toDouble(), synchronous = true, lr)) break
+                    readAny = true
+                    val mono = (lr[0] + lr[1]) * 0.5
+                    lp += (mono - lp) * lpAlpha
+                    sumLowSq += lp * lp
+                    sumFullSq += mono * mono
+                }
+                if (!readAny) break
+                val lowRms = sqrt(sumLowSq / hop)
+                val fullRms = sqrt(sumFullSq / hop)
+                val lowFlux = (lowRms - prevLow).coerceAtLeast(0.0)
+                val fullFlux = (fullRms - prevFull).coerceAtLeast(0.0)
+                prevLow = lowRms
+                prevFull = fullRms
+                val onset = lowFlux * 1.65 + fullFlux * 0.75 + fullRms * 0.12
+                val tUs = (f.toDouble() / sampleRate * 1_000_000.0).toLong()
+                fluxFrames.add(tUs to onset)
+                f += hop
+            }
+        } finally {
+            src.release()
+        }
+
+        if (fluxFrames.size < 8) return emptyList()
+        val minSpacingUs = if (dense) 210_000L else 400_000L
         val beats = ArrayList<Long>()
-        val window = 8
-        for (idx in window until energies.size - 1) {
+        val window = 10
+        val mult = if (dense) 1.45 else 1.85
+        for (idx in window until fluxFrames.size - 1) {
             var localAvg = 0.0
-            for (w in idx - window until idx) localAvg += energies[w].second
+            for (w in idx - window until idx) localAvg += fluxFrames[w].second
             localAvg /= window
-            val cur = energies[idx].second
-            val prev = energies[idx - 1].second
-            val next = energies[idx + 1].second
-            if (cur >= prev && cur > next && cur > localAvg * (if (dense) 1.38 else 1.65) && cur > 0.025) {
-                val tUs = energies[idx].first
+            val cur = fluxFrames[idx].second
+            val prev = fluxFrames[idx - 1].second
+            val next = fluxFrames[idx + 1].second
+            if (cur >= prev && cur > next && cur > localAvg * mult && cur > 0.018) {
+                val tUs = fluxFrames[idx].first
                 if (beats.isEmpty() || tUs - beats.last() >= minSpacingUs) {
                     beats.add(tUs)
                 }

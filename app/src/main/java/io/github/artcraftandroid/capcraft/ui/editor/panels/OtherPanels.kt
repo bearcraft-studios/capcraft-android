@@ -70,7 +70,16 @@ import org.json.JSONObject
 private data class Anim(val name: String, val category: String, val keys: (base: Base) -> List<Triple<String, Double, Double>>)
 
 /** The clip's resting values the keys lead to or from. */
-private data class Base(val scale: Double, val x: Double, val y: Double, val rotation: Double, val opacity: Double)
+private data class Base(
+    val scale: Double,
+    val x: Double,
+    val y: Double,
+    val rotation: Double,
+    val opacity: Double,
+    val rx: Double = 0.0,
+    val ry: Double = 0.0,
+    val z: Double = 0.0,
+)
 
 /** Keys for one property through a run of (at, value) stops. */
 private fun run(property: String, vararg stops: Pair<Double, Double>) = stops.map { (at, v) -> Triple(property, at, v) }
@@ -114,6 +123,10 @@ private val IN = listOf(
         run("rotation", 0.0 to b.rotation - 10, 0.2 to b.rotation + 8, 0.4 to b.rotation - 6, 0.6 to b.rotation + 4, 0.8 to b.rotation - 2, 1.0 to b.rotation) +
             run("scale", 0.0 to b.scale * 0.8, 1.0 to b.scale)
     },
+    Anim("Flip Y", "2.5D") { b -> run("rotateY", 0.0 to b.ry - 75.0, 1.0 to b.ry) + run("opacity", 0.0 to 0.0, 0.45 to b.opacity) },
+    Anim("Flip X", "2.5D") { b -> run("rotateX", 0.0 to b.rx + 75.0, 1.0 to b.rx) + run("opacity", 0.0 to 0.0, 0.45 to b.opacity) },
+    Anim("3D Card", "2.5D") { b -> run("rotateY", 0.0 to b.ry + 45.0, 1.0 to b.ry) + run("rotateX", 0.0 to b.rx - 25.0, 1.0 to b.rx) + run("zOffset", 0.0 to b.z - 0.5, 1.0 to b.z) },
+    Anim("Depth pop", "2.5D") { b -> run("zOffset", 0.0 to b.z - 0.85, 0.65 to b.z + 0.15, 1.0 to b.z) + run("opacity", 0.0 to 0.0, 0.35 to b.opacity) },
 )
 
 private fun inNamed(name: String) = IN.first { it.name == name }
@@ -149,6 +162,10 @@ private val OUT = listOf(
     backwards("Elastic out", inNamed("Elastic")),
     backwards("Pop down", inNamed("Pop up")),
     backwards("Wiggle out", inNamed("Wiggle in")),
+    backwards("Flip Y out", inNamed("Flip Y")),
+    backwards("Flip X out", inNamed("Flip X")),
+    backwards("3D Card out", inNamed("3D Card")),
+    backwards("Depth away", inNamed("Depth pop")),
 )
 
 private val COMBO = listOf(
@@ -173,6 +190,13 @@ private val COMBO = listOf(
     Anim("Zoom pulse", "Basic") { b -> run("scale", 0.0 to b.scale, 0.5 to b.scale * 1.15, 1.0 to b.scale) },
     Anim("Jump", "Motion") { b ->
         run("offsetY", 0.0 to b.y, 0.2 to b.y - 0.08, 0.4 to b.y, 0.5 to b.y, 0.7 to b.y - 0.08, 0.9 to b.y, 1.0 to b.y)
+    },
+    Anim("3D Hover", "2.5D") { b ->
+        run("rotateY", 0.0 to b.ry - 14, 0.5 to b.ry + 14, 1.0 to b.ry - 14) +
+            run("rotateX", 0.0 to b.rx + 8, 0.5 to b.rx - 8, 1.0 to b.rx + 8)
+    },
+    Anim("3D Rock", "2.5D") { b ->
+        run("rotateY", 0.0 to b.ry, 0.25 to b.ry - 18, 0.5 to b.ry, 0.75 to b.ry + 18, 1.0 to b.ry)
     },
 )
 
@@ -302,9 +326,10 @@ fun AnimationChoices(vm: EditorViewModel, clipId: String, fixedTab: Int? = null,
         val base = Base(
             json.optDouble("scale", 1.0), json.optDouble("offsetX", 0.0), json.optDouble("offsetY", 0.0),
             json.optDouble("rotation", 0.0), json.optDouble("opacity", 1.0),
+            json.optDouble("rotateX", 0.0), json.optDouble("rotateY", 0.0), json.optDouble("zOffset", 0.0),
         )
         val batch = JSONArray()
-        for (p in listOf("opacity", "scale", "offsetX", "offsetY", "rotation")) {
+        for (p in listOf("opacity", "scale", "offsetX", "offsetY", "rotation", "rotateX", "rotateY", "zOffset")) {
             batch.put(JSONObject().put("op", "clearClipKeys").put("clipId", clip.id).put("property", p))
         }
 

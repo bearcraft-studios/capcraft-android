@@ -7,17 +7,29 @@ import android.graphics.ColorMatrix
 import android.graphics.PorterDuff
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.opengl.Matrix
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.FloatBuffer
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
- * Shared OpenGL ES 2.0 scene compositor used by both [GpuPreviewRenderer] (TextureView preview)
+ * Shared OpenGL ES 3.0 / 2.0 multi-pass scene compositor used by both [GpuPreviewRenderer] (TextureView preview)
  * and [ExportEngine] (hardware-accelerated GPU export onto MediaCodec's input Surface).
+ *
+ * Features:
+ * - Native `GL_TEXTURE_3D` trilinear LUT grading on ES 3.0 (with 2D atlas fallback on ES 2.0).
+ * - 3-FBO ping-pong multi-pass pipeline (separable 2-pass Gaussian blur, multi-pass Bloom/Halation/Corona,
+ *   and shader-evaluated blend modes against live backdrop FBO).
+ * - 2.5D perspective transform (`rotateX`, `rotateY`, `rotation`, `zOffset`) + optional 2D camera rig.
+ * - Real-time GPU Chroma/Luma key and full geometric SDF masks.
  *
  * All methods must be called on the active EGL context's thread.
  */
@@ -33,14 +45,44 @@ internal class GpuSceneRenderer(
         val height: Int,
     )
 
+    private data class MaskSpec(
+        val shape: Int = -1,
+        val rect: FloatArray = floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f),
+        val extra: FloatArray = floatArrayOf(0f, 0f, 0f, 0f),
+    )
+
+    private data class KeySpec(
+        val mode: Int = 0,
+        val color: FloatArray = floatArrayOf(0f, 1f, 0f, 1f),
+        val params: FloatArray = floatArrayOf(0f, 0f, 0f, 0f),
+    )
+
+    private data class ClipShaderFx(
+        val mode: Int = GpuShaders.EFFECT_NONE,
+        val amount: Float = 0f,
+        val dirX: Float = 1f,
+        val dirY: Float = 0f,
+        val params: FloatArray = floatArrayOf(0f, 0f, 0f, 0f),
+        val tint: FloatArray = floatArrayOf(0f, 0f, 0f, 0f),
+    )
+
     private var prog2D: GpuShaders.Program? = null
     private var progOes: GpuShaders.Program? = null
     private lateinit var posBuf: FloatBuffer
     private lateinit var uvBuf: FloatBuffer
 
+    @Volatile var lastActiveLayerCount: Int = 0
+        private set
+
+    private fun effectiveMaxDecoders(): Int =
+        if (exactMode) maxDecoders else AutoAdaptiveGovernor.budgets().maxPreviewDecoders
+
+    private fun effectiveMaxImageDim(): Int =
+        if (exactMode) maxImageDimCap else AutoAdaptiveGovernor.budgets().maxPreviewImageDim
+
     private val videoDecoders = object : LinkedHashMap<String, VideoSurfaceDecoder>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, VideoSurfaceDecoder>): Boolean {
-            if (size > maxDecoders) {
+            if (size > effectiveMaxDecoders()) {
                 eldest.value.release()
                 return true
             }
@@ -78,12 +120,25 @@ internal class GpuSceneRenderer(
         }
     }
 
-    private val lutTextures = HashMap<String, Pair<Int, Int>>()
+    private data class DynamicTexSlot(
+        var texId: Int = 0,
+        var lastBmpHash: Int = 0,
+        var width: Int = 0,
+        var height: Int = 0,
+    )
 
-    private var fboIds = IntArray(2)
-    private var fboTexIds = IntArray(2)
+    private val dynamicLayerTextures = HashMap<String, DynamicTexSlot>()
+
+    private val lutTextures3D = HashMap<String, Pair<Int, Int>>()
+    private val lutTextures2D = HashMap<String, Pair<Int, Int>>()
+
+    private var fboIds = IntArray(3)
+    private var fboTexIds = IntArray(3)
     private var fboW = 0
     private var fboH = 0
+    private var activeFbo = 0
+    private var curVpW = 1
+    private var curVpH = 1
 
     private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val flipYMatrix = FloatArray(16).apply {
@@ -93,21 +148,29 @@ internal class GpuSceneRenderer(
     }
     private val identity4x4 = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val zeroVec4 = floatArrayOf(0f, 0f, 0f, 0f)
-    private val projMatrix = FloatArray(16)
+    private val unitCropRect = floatArrayOf(0f, 0f, 1f, 1f)
+    private val projOrtho = FloatArray(16)
+    private val projPersp = FloatArray(16)
     private val modelMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
+
+    // Scene-level 2D camera state for the active frame
+    private var camPanX = 0f
+    private var camPanY = 0f
+    private var camZoom = 1f
+    private var camRot = 0f
 
     private var lastDoc: JSONObject? = null
     private var cachedMediaMap: Map<String, JSONObject> = emptyMap()
     private var cachedFonts: Map<String, android.graphics.Typeface> = emptyMap()
     private val loggedFallbacks = HashSet<String>()
 
-    fun initGl() {
+    fun initGl(es3Supported: Boolean = false) {
         val (p, u) = GpuShaders.createQuadBuffers()
         posBuf = p
         uvBuf = u
-        prog2D = GpuShaders.Program(external = false)
-        progOes = GpuShaders.Program(external = true)
+        prog2D = GpuShaders.Program(external = false, es3Requested = es3Supported)
+        progOes = GpuShaders.Program(external = true, es3Requested = es3Supported)
     }
 
     fun releaseGl() {
@@ -119,8 +182,12 @@ internal class GpuSceneRenderer(
         fallbackVideoTex.clear()
         overlayTextures.values.forEach { GLES20.glDeleteTextures(1, intArrayOf(it.texId), 0) }
         overlayTextures.clear()
-        lutTextures.values.forEach { GLES20.glDeleteTextures(1, intArrayOf(it.first), 0) }
-        lutTextures.clear()
+        dynamicLayerTextures.values.forEach { if (it.texId != 0) GLES20.glDeleteTextures(1, intArrayOf(it.texId), 0) }
+        dynamicLayerTextures.clear()
+        lutTextures3D.values.forEach { GLES20.glDeleteTextures(1, intArrayOf(it.first), 0) }
+        lutTextures3D.clear()
+        lutTextures2D.values.forEach { GLES20.glDeleteTextures(1, intArrayOf(it.first), 0) }
+        lutTextures2D.clear()
         deleteFbos()
         prog2D?.release()
         prog2D = null
@@ -131,6 +198,21 @@ internal class GpuSceneRenderer(
     }
 
     fun renderFrame(doc: JSONObject, timeUs: Long, w: Int, h: Int, motion: Motion) {
+        if (!exactMode && AutoAdaptiveGovernor.consumePendingGlTrim()) {
+            fallbackVideoTex.values.forEach { GLES20.glDeleteTextures(1, intArrayOf(it), 0) }
+            fallbackVideoTex.clear()
+            while (imageTextures.size > 4) {
+                val eldest = imageTextures.entries.firstOrNull() ?: break
+                imageTextures.remove(eldest.key)?.let { GLES20.glDeleteTextures(1, intArrayOf(it.first), 0) }
+            }
+            while (overlayTextures.size > 6) {
+                val eldest = overlayTextures.entries.firstOrNull() ?: break
+                overlayTextures.remove(eldest.key)?.let { GLES20.glDeleteTextures(1, intArrayOf(it.texId), 0) }
+            }
+            dynamicLayerTextures.values.forEach { if (it.texId != 0) GLES20.glDeleteTextures(1, intArrayOf(it.texId), 0) }
+            dynamicLayerTextures.clear()
+        }
+
         val tl = doc.optJSONObject("timeline")
         val video = doc.optJSONObject("video") ?: JSONObject()
         val canvasArr = video.optJSONArray("canvas")
@@ -143,35 +225,72 @@ internal class GpuSceneRenderer(
         val clips = tl?.optJSONArray("clips") ?: JSONArray()
         val time = seconds(timeUs).coerceAtLeast(0.0)
 
+        val deferSecondary = !exactMode && AutoAdaptiveGovernor.shouldDeferSecondaryShaders(motion)
         var hasPostEffect = false
+        var hasBlendLayer = false
+        var hasMultiPassBg = false
+        var activeLayers = 0
         for (i in 0 until clips.length()) {
             val c = clips.getJSONObject(i)
-            if (c.optString("kind") == "layer") {
-                val s = c.optDouble("start", 0.0)
-                val d = c.optDouble("duration", 0.0)
-                if (time >= s && time < s + d) {
+            val s = c.optDouble("start", 0.0)
+            val d = c.optDouble("duration", 0.0)
+            if (time >= s && time < s + d) {
+                activeLayers++
+                val kind = c.optString("kind")
+                if (kind == "layer" && !deferSecondary) {
                     hasPostEffect = true
-                    break
+                }
+                if (GpuShaders.blendModeIndex(c.optString("blend")) != GpuShaders.BLEND_NORMAL) {
+                    hasBlendLayer = true
                 }
             }
         }
+        val extraBg = tl?.optJSONObject("extra")?.optJSONObject("capcraftBackground")
+        if (extraBg?.optString("kind") == "blur" && !deferSecondary && motion != Motion.SCRUBBING) {
+            hasMultiPassBg = true
+        }
+        lastActiveLayerCount = activeLayers
 
-        var activeFbo = 0
-        if (hasPostEffect) {
-            ensureFbos(w, h)
+        val renderScale = if (exactMode) 1.0f else AutoAdaptiveGovernor.effectivePreviewRenderScale(motion)
+        val rw = if (renderScale < 0.98f) {
+            even((w * renderScale).roundToInt().coerceAtLeast(160).coerceAtMost(w).toUInt()).toInt()
+        } else {
+            w
+        }
+        val rh = if (renderScale < 0.98f) {
+            even((h * renderScale).roundToInt().coerceAtLeast(160).coerceAtMost(h).toUInt()).toInt()
+        } else {
+            h
+        }
+        val useOffscreen = hasPostEffect || hasBlendLayer || hasMultiPassBg || rw != w || rh != h
+
+        activeFbo = 0
+        if (useOffscreen) {
+            ensureFbos(rw, rh)
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[0])
         } else {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         }
 
-        GLES20.glViewport(0, 0, w, h)
+        curVpW = rw
+        curVpH = rh
+        updateCameraRig(tl, time)
+
+        GLES20.glViewport(0, 0, rw, rh)
+        GLES20.glDisable(GLES20.GL_CULL_FACE)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glClearColor(baseR, baseG, baseB, baseA)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
-        Matrix.orthoM(projMatrix, 0, 0f, w.toFloat(), h.toFloat(), 0f, -1f, 1f)
-        if (tl == null) return
+        setProjectionMatrices(rw, rh)
+        if (tl == null) {
+            if (useOffscreen) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            }
+            return
+        }
 
         if (lastDoc !== doc) {
             val map = HashMap<String, JSONObject>()
@@ -188,7 +307,7 @@ internal class GpuSceneRenderer(
 
         val scrubFast = !exactMode && motion == Motion.SCRUBBING
         val isPlaying = !exactMode && motion == Motion.PLAYING
-        drawBackgroundGpu(tl, tracks, clips, mediaMap, time, w, h, scrubFast, isPlaying)
+        drawBackgroundGpu(tl, tracks, clips, mediaMap, time, rw, rh, scrubFast, isPlaying, useOffscreen && !deferSecondary)
 
         for (tIdx in 0 until tracks.length()) {
             val tr = tracks.getJSONObject(tIdx)
@@ -213,43 +332,87 @@ internal class GpuSceneRenderer(
                 when (kind) {
                     "video", "image" -> {
                         val m = mediaMap[clip.optString("mediaId")] ?: continue
-                        drawVisualClipGpu(clip, m, atNorm, time - start, w, h, scrubFast, isPlaying)
+                        drawVisualClipGpu(clip, m, atNorm, time - start, time.toFloat(), rw, rh, scrubFast, isPlaying, useOffscreen)
                     }
                     "layer" -> {
                         val effs = clip.optJSONArray("videoEffects") ?: clip.optJSONArray("filters")
                         if (effs != null && hasPostEffect) {
                             for (ei in 0 until effs.length()) {
                                 val link = effs.optJSONObject(ei) ?: continue
-                                val srcTex = fboTexIds[activeFbo]
-                                activeFbo = 1 - activeFbo
-                                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[activeFbo])
-                                GLES20.glViewport(0, 0, w, h)
-                                GLES20.glClearColor(0f, 0f, 0f, 1f)
-                                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                                drawEffectPass(srcTex, link.optString("id"), link.optJSONObject("params"), w, h)
+                                runPostEffectPass(
+                                    effectId = link.optString("id"),
+                                    params = link.optJSONObject("params"),
+                                    timeSec = time.toFloat(),
+                                    w = rw,
+                                    h = rh,
+                                    deferMultiPass = deferSecondary,
+                                )
                             }
                         }
                     }
-                    "shape", "text" -> drawOverlayClipGpu(clip, atNorm, time - start, w, h, cachedFonts)
+                    "shape", "text" -> drawOverlayClipGpu(clip, atNorm, time - start, time.toFloat(), rw, rh, cachedFonts, useOffscreen)
+                    "svg", "lottie", "model3d", "threejs" -> drawDynamicLayerGpu(clip, kind, atNorm, time - start, time.toFloat(), rw, rh, scrubFast, useOffscreen)
                 }
             }
         }
 
-        if (hasPostEffect) {
+        if (useOffscreen) {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            curVpW = w
+            curVpH = h
             GLES20.glViewport(0, 0, w, h)
+            setProjectionMatrices(w, h)
             GLES20.glDisable(GLES20.GL_BLEND)
             drawQuad2D(
                 texId = fboTexIds[activeFbo], texMatrix = identityMatrix,
                 cx = w * 0.5f, cy = h * 0.5f, drawW = w.toFloat(), drawH = h.toFloat(),
-                rotDeg = 0f, flipH = false, flipV = false, cropRect = floatArrayOf(0f, 0f, 1f, 1f),
+                rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+                flipH = false, flipV = false, cropRect = unitCropRect,
                 opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
-                maskShape = -1, maskSize = 1f, maskInvert = false,
-                effectMode = 0, effectAmount = 0f, tintColor = zeroVec4, flashColor = zeroVec4,
-                texW = w, texH = h,
+                mask = MaskSpec(), key = KeySpec(), fx = ClipShaderFx(), timeSec = time.toFloat(),
+                blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
+                texW = rw, texH = rh,
             )
             GLES20.glEnable(GLES20.GL_BLEND)
         }
+    }
+
+    private fun updateCameraRig(tl: JSONObject?, timeSec: Double) {
+        val cam = tl?.optJSONObject("extra")?.optJSONObject("camera")
+        if (cam == null) {
+            camPanX = 0f; camPanY = 0f; camZoom = 1f; camRot = 0f
+            return
+        }
+        val hasKeys = cam.optJSONArray("keys")?.let { it.length() > 0 } == true
+        if (hasKeys) {
+            val dur = cam.optDouble("duration", 10.0).coerceAtLeast(0.1)
+            val at = (timeSec / dur).coerceIn(0.0, 1.0)
+            camPanX = TimelineEngine.valueAt(cam, "offsetX", at).toFloat()
+            camPanY = TimelineEngine.valueAt(cam, "offsetY", at).toFloat()
+            camZoom = TimelineEngine.valueAt(cam, "scale", at).toFloat().coerceIn(0.25f, 4f)
+            camRot = TimelineEngine.valueAt(cam, "rotation", at).toFloat()
+        } else {
+            camPanX = cam.optDouble("panX", cam.optDouble("offsetX", 0.0)).toFloat()
+            camPanY = cam.optDouble("panY", cam.optDouble("offsetY", 0.0)).toFloat()
+            camZoom = cam.optDouble("zoom", cam.optDouble("scale", 1.0)).toFloat().coerceIn(0.25f, 4f)
+            camRot = cam.optDouble("rotation", 0.0).toFloat()
+        }
+        val shake = cam.optDouble("shake", 0.0).toFloat()
+        if (shake > 0.001f) {
+            val t = timeSec.toFloat() * 11f
+            camPanX += sin(t * 1.7f) * shake * 0.02f
+            camPanY += cos(t * 2.3f) * shake * 0.02f
+        }
+    }
+
+    private fun setProjectionMatrices(w: Int, h: Int) {
+        Matrix.orthoM(projOrtho, 0, 0f, w.toFloat(), h.toFloat(), 0f, -1f, 1f)
+        val camDist = max(w, h).coerceAtLeast(2).toFloat() * 1.45f
+        val near = camDist * 0.1f
+        val far = camDist * 6.0f
+        val halfW = (w * 0.5f) * (near / camDist)
+        val halfH = (h * 0.5f) * (near / camDist)
+        Matrix.frustumM(projPersp, 0, -halfW, halfW, halfH, -halfH, near, far)
     }
 
     private fun ensureFbos(w: Int, h: Int) {
@@ -257,10 +420,10 @@ internal class GpuSceneRenderer(
         deleteFbos()
         fboW = w
         fboH = h
-        PerfLog.i("Scene", "allocating ping-pong FBO ${w}x${h}")
-        GLES20.glGenFramebuffers(2, fboIds, 0)
-        GLES20.glGenTextures(2, fboTexIds, 0)
-        for (i in 0..1) {
+        PerfLog.i("Scene", "allocating 3 ping-pong FBOs ${w}x${h}")
+        GLES20.glGenFramebuffers(3, fboIds, 0)
+        GLES20.glGenTextures(3, fboTexIds, 0)
+        for (i in 0..2) {
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexIds[i])
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
@@ -275,15 +438,16 @@ internal class GpuSceneRenderer(
     }
 
     private fun deleteFbos() {
-        if (fboIds[0] != 0 || fboIds[1] != 0) {
-            GLES20.glDeleteFramebuffers(2, fboIds, 0)
-            fboIds[0] = 0; fboIds[1] = 0
+        if (fboIds.any { it != 0 }) {
+            GLES20.glDeleteFramebuffers(3, fboIds, 0)
+            fboIds.fill(0)
         }
-        if (fboTexIds[0] != 0 || fboTexIds[1] != 0) {
-            GLES20.glDeleteTextures(2, fboTexIds, 0)
-            fboTexIds[0] = 0; fboTexIds[1] = 0
+        if (fboTexIds.any { it != 0 }) {
+            GLES20.glDeleteTextures(3, fboTexIds, 0)
+            fboTexIds.fill(0)
         }
-        fboW = 0; fboH = 0
+        fboW = 0
+        fboH = 0
     }
 
     private fun drawBackgroundGpu(
@@ -296,6 +460,7 @@ internal class GpuSceneRenderer(
         h: Int,
         scrubFast: Boolean,
         isPlaying: Boolean,
+        canMultiPassBlur: Boolean,
     ) {
         val extra = tl.optJSONObject("extra") ?: return
         val mainId = if (tracks.length() > 0) tracks.getJSONObject(0).optString("id") else ""
@@ -313,7 +478,7 @@ internal class GpuSceneRenderer(
         }
         val perClip = activeMain?.let { extra.optJSONObject("capcraftBackgrounds")?.optJSONObject(it.optString("id")) }
         val bg = perClip ?: extra.optJSONObject("capcraftBackground") ?: return
-        val imgDim = min(max(w, h), maxImageDimCap)
+        val imgDim = min(max(w, h), effectiveMaxImageDim())
         when (bg.optString("kind")) {
             "color" -> {
                 val c = FrameCompositor.parseColor(bg.optString("color"), Color.BLACK)
@@ -329,10 +494,11 @@ internal class GpuSceneRenderer(
                         texId = tex.first, texMatrix = flipYMatrix,
                         cx = w * 0.5f, cy = h * 0.5f,
                         drawW = tex.second.first * scale, drawH = tex.second.second * scale,
-                        rotDeg = 0f, flipH = false, flipV = false, cropRect = floatArrayOf(0f, 0f, 1f, 1f),
+                        rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+                        flipH = false, flipV = false, cropRect = unitCropRect,
                         opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
-                        maskShape = -1, maskSize = 1f, maskInvert = false,
-                        effectMode = 0, effectAmount = 0f, tintColor = zeroVec4, flashColor = zeroVec4,
+                        mask = MaskSpec(), key = KeySpec(), fx = ClipShaderFx(), timeSec = time.toFloat(),
+                        blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
                         texW = tex.second.first, texH = tex.second.second,
                     )
                 }
@@ -344,6 +510,8 @@ internal class GpuSceneRenderer(
                 val path = m.optString("path")
                 if (path.isEmpty()) return
                 val localSec = time - main.optDouble("start", 0.0)
+                val inlineBlur = if (canMultiPassBlur) ClipShaderFx() else ClipShaderFx(mode = GpuShaders.EFFECT_BLUR_FAST, amount = level * 3.5f)
+                var drewSource = false
                 if (main.optString("kind") == "image") {
                     val tex = getImageTexture(path, imgDim) ?: return
                     val scale = max(w.toFloat() / tex.second.first, h.toFloat() / tex.second.second)
@@ -351,13 +519,14 @@ internal class GpuSceneRenderer(
                         texId = tex.first, texMatrix = flipYMatrix,
                         cx = w * 0.5f, cy = h * 0.5f,
                         drawW = tex.second.first * scale, drawH = tex.second.second * scale,
-                        rotDeg = 0f, flipH = false, flipV = false, cropRect = floatArrayOf(0f, 0f, 1f, 1f),
+                        rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+                        flipH = false, flipV = false, cropRect = unitCropRect,
                         opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
-                        maskShape = -1, maskSize = 1f, maskInvert = false,
-                        effectMode = 2, effectAmount = level * 3.5f,
-                        tintColor = zeroVec4, flashColor = zeroVec4,
+                        mask = MaskSpec(), key = KeySpec(), fx = inlineBlur, timeSec = time.toFloat(),
+                        blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
                         texW = tex.second.first, texH = tex.second.second,
                     )
+                    drewSource = true
                 } else {
                     val atUs = videoSourceTimeUs(main, localSec)
                     val dec = decoderFor(path)
@@ -370,13 +539,18 @@ internal class GpuSceneRenderer(
                             texId = dec.oesTexId, texMatrix = dec.texMatrix,
                             cx = w * 0.5f, cy = h * 0.5f,
                             drawW = vw * scale, drawH = vh * scale,
-                            rotDeg = 0f, flipH = false, flipV = false, cropRect = floatArrayOf(0f, 0f, 1f, 1f),
+                            rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+                            flipH = false, flipV = false, cropRect = unitCropRect,
                             opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
-                            maskShape = -1, maskSize = 1f, maskInvert = false,
-                            effectMode = 2, effectAmount = level * 3.5f,
-                            flashColor = zeroVec4, texW = vw, texH = vh,
+                            mask = MaskSpec(), key = KeySpec(), fx = inlineBlur, timeSec = time.toFloat(),
+                            blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
+                            texW = vw, texH = vh,
                         )
+                        drewSource = true
                     }
+                }
+                if (drewSource && canMultiPassBlur) {
+                    runSeparableBlurPasses(radiusPx = level * 4.5f, w = w, h = h)
                 }
             }
         }
@@ -401,24 +575,52 @@ internal class GpuSceneRenderer(
         media: JSONObject,
         atNorm: Double,
         localTimeSec: Double,
+        timelineTimeSec: Float,
         canvasW: Int,
         canvasH: Int,
         scrubFast: Boolean,
         isPlaying: Boolean,
+        offscreenActive: Boolean,
     ) {
         val path = media.optString("path")
         if (path.isEmpty()) return
         val kind = clip.optString("kind")
 
-        val scale = TimelineEngine.valueAt(clip, "scale", atNorm).toFloat()
-        val ox = TimelineEngine.valueAt(clip, "offsetX", atNorm).toFloat()
-        val oy = TimelineEngine.valueAt(clip, "offsetY", atNorm).toFloat()
-        val rot = TimelineEngine.valueAt(clip, "rotation", atNorm).toFloat()
+        var scale = TimelineEngine.valueAt(clip, "scale", atNorm).toFloat()
+        var ox = TimelineEngine.valueAt(clip, "offsetX", atNorm).toFloat()
+        var oy = TimelineEngine.valueAt(clip, "offsetY", atNorm).toFloat()
+        var rot = TimelineEngine.valueAt(clip, "rotation", atNorm).toFloat()
+        val rotX = TimelineEngine.valueAt(clip, "rotateX", atNorm).toFloat()
+        val rotY = TimelineEngine.valueAt(clip, "rotateY", atNorm).toFloat()
+        val zOffset = TimelineEngine.valueAt(clip, "zOffset", atNorm).toFloat()
         var opacity = TimelineEngine.valueAt(clip, "opacity", atNorm).toFloat().coerceIn(0f, 1f)
         val stretchX = clip.optDouble("stretchX", 1.0).toFloat()
         val stretchY = clip.optDouble("stretchY", 1.0).toFloat()
         val flipH = clip.optBoolean("flipH", false)
         val flipV = clip.optBoolean("flipV", false)
+
+        // Apply dynamic clip-level motion FX (`capcraft.shake`, `capcraft.pulse`, `capcraft.swing`, `capcraft.zoom-in`)
+        val tSec = localTimeSec.toFloat()
+        FrameCompositor.findEffectParams(clip, "capcraft.shake")?.let { p ->
+            val amt = (p.optDouble("amount", 20.0).toFloat() / 1080f)
+            val spd = p.optDouble("speed", 5.0).toFloat() * 6f
+            ox += sin(tSec * spd * 1.3f) * amt
+            oy += cos(tSec * spd * 1.7f) * amt
+        }
+        FrameCompositor.findEffectParams(clip, "capcraft.pulse")?.let { p ->
+            val amt = (p.optDouble("amount", 15.0).toFloat() / 100f)
+            val spd = p.optDouble("speed", 1.0).toFloat() * 2f * PI.toFloat()
+            scale *= (1f + amt * 0.5f * (1f + sin(tSec * spd)))
+        }
+        FrameCompositor.findEffectParams(clip, "capcraft.swing")?.let { p ->
+            val ang = p.optDouble("angle", 8.0).toFloat()
+            val spd = p.optDouble("speed", 1.0).toFloat() * 2f * PI.toFloat()
+            rot += sin(tSec * spd) * ang
+        }
+        FrameCompositor.findEffectParams(clip, "capcraft.zoom-in")?.let { p ->
+            val rate = (p.optDouble("rate", 6.0).toFloat() / 100f)
+            scale *= (1f + rate * tSec)
+        }
 
         val crop = clip.optJSONObject("crop")
         val cL = (crop?.optDouble("left", 0.0) ?: 0.0).toFloat().coerceIn(0f, 0.9f)
@@ -436,7 +638,8 @@ internal class GpuSceneRenderer(
         if (trans != null) {
             val tDur = trans.optDouble("duration", 0.5).coerceAtLeast(0.05)
             if (localTimeSec < tDur) {
-                val p = (localTimeSec / tDur).toFloat().coerceIn(0f, 1f)
+                val rawP = (localTimeSec / tDur).coerceIn(0.0, 1.0)
+                val p = TimelineEngine.cubicBezierY(rawP, 0.25, 0.1, 0.25, 1.0).toFloat()
                 val tid = trans.optString("id")
                 when {
                     tid.contains("fade-black") -> { opacity *= p; flashBlack = (1f - p) * 0.65f }
@@ -456,35 +659,39 @@ internal class GpuSceneRenderer(
 
         val cm = FrameCompositor.buildColorMatrixForClip(clip)
         val (lutId, lutMix) = findLutOnClip(clip)
+        val mask = resolveMaskSpec(clip)
+        val keySpec = resolveKeySpec(clip)
+        val inlineFx = resolveInlineShaderFx(clip)
 
-        val maskParams = FrameCompositor.findEffectParams(clip, "concat.mask")
-        val maskShape = maskParams?.optInt("shape", 2) ?: -1
-        val maskSize = maskParams?.optDouble("size", 0.6)?.toFloat()?.coerceAtLeast(0.05f) ?: 1f
-        val maskInvert = maskParams?.optBoolean("invert", false) ?: false
-
-        GpuShaders.applyBlendMode(clip.optString("blend"))
+        val rawBlend = GpuShaders.blendModeIndex(clip.optString("blend"))
+        val useShaderBlend = offscreenActive && rawBlend != GpuShaders.BLEND_NORMAL
+        val blendBackdrop = if (useShaderBlend) prepareBlendBackdrop(canvasW, canvasH, timelineTimeSec) else 0
+        if (useShaderBlend) GLES20.glDisable(GLES20.GL_BLEND) else applyGlBlendFallback(rawBlend)
 
         val cx = (0.5f + ox) * canvasW + transOffsetX
         val cy = (0.5f + oy) * canvasH
-        val imgDim = min(max(canvasW, canvasH), maxImageDimCap)
+        val imgDim = min(max(canvasW, canvasH), effectiveMaxImageDim())
 
         if (kind == "image") {
-            val tex = getImageTexture(path, imgDim) ?: return
-            val effW = (tex.second.first * (1f - cL - cR)).coerceAtLeast(1f)
-            val effH = (tex.second.second * (1f - cT - cB)).coerceAtLeast(1f)
-            val fit = min(canvasW / effW, canvasH / effH)
-            val drawW = effW * fit * scale * stretchX * transScale
-            val drawH = effH * fit * scale * stretchY * transScale
-            drawQuad2D(
-                texId = tex.first, texMatrix = flipYMatrix,
-                cx = cx, cy = cy, drawW = drawW, drawH = drawH,
-                rotDeg = rot, flipH = flipH, flipV = flipV,
-                cropRect = cropRect, opacity = opacity, wipeProg = wipeProg,
-                cm = cm, lutId = lutId, lutMix = lutMix,
-                maskShape = maskShape, maskSize = maskSize, maskInvert = maskInvert,
-                effectMode = 0, effectAmount = 0f, tintColor = zeroVec4, flashColor = flashVec,
-                texW = tex.second.first, texH = tex.second.second,
-            )
+            val tex = getImageTexture(path, imgDim)
+            if (tex != null) {
+                val effW = (tex.second.first * (1f - cL - cR)).coerceAtLeast(1f)
+                val effH = (tex.second.second * (1f - cT - cB)).coerceAtLeast(1f)
+                val fit = min(canvasW / effW, canvasH / effH)
+                val drawW = effW * fit * scale * stretchX * transScale
+                val drawH = effH * fit * scale * stretchY * transScale
+                drawQuad2D(
+                    texId = tex.first, texMatrix = flipYMatrix,
+                    cx = cx, cy = cy, drawW = drawW, drawH = drawH,
+                    rotDeg = rot, rotX = rotX, rotY = rotY, zOffset = zOffset, use25D = true,
+                    flipH = flipH, flipV = flipV, cropRect = cropRect,
+                    opacity = opacity, wipeProg = wipeProg, cm = cm, lutId = lutId, lutMix = lutMix,
+                    mask = mask, key = keySpec, fx = inlineFx, timeSec = timelineTimeSec,
+                    blendMode = if (useShaderBlend) rawBlend else GpuShaders.BLEND_NORMAL,
+                    backdropTexId = blendBackdrop, flashColor = flashVec,
+                    texW = tex.second.first, texH = tex.second.second,
+                )
+            }
         } else {
             val atUs = videoSourceTimeUs(clip, localTimeSec)
             val dec = decoderFor(path)
@@ -500,38 +707,43 @@ internal class GpuSceneRenderer(
                 drawQuadOes(
                     texId = dec.oesTexId, texMatrix = dec.texMatrix,
                     cx = cx, cy = cy, drawW = drawW, drawH = drawH,
-                    rotDeg = rot, flipH = flipH, flipV = flipV,
-                    cropRect = cropRect, opacity = opacity, wipeProg = wipeProg,
-                    cm = cm, lutId = lutId, lutMix = lutMix,
-                    maskShape = maskShape, maskSize = maskSize, maskInvert = maskInvert,
-                    effectMode = 0, effectAmount = 0f, flashColor = flashVec,
+                    rotDeg = rot, rotX = rotX, rotY = rotY, zOffset = zOffset, use25D = true,
+                    flipH = flipH, flipV = flipV, cropRect = cropRect,
+                    opacity = opacity, wipeProg = wipeProg, cm = cm, lutId = lutId, lutMix = lutMix,
+                    mask = mask, key = keySpec, fx = inlineFx, timeSec = timelineTimeSec,
+                    blendMode = if (useShaderBlend) rawBlend else GpuShaders.BLEND_NORMAL,
+                    backdropTexId = blendBackdrop, flashColor = flashVec,
                     texW = mw, texH = mh,
                 )
             } else {
                 if (loggedFallbacks.add(path)) {
                     PerfLog.w("Scene", "CPU frame fallback triggered for '${path.substringAfterLast('/')}' exact=$exactMode scrub=$scrubFast")
                 }
-                val bmp = MediaProbe.decodeVideoFrame(path, atUs, imgDim) ?: return
-                val texId = fallbackVideoTex[path] ?: 0
-                val uploaded = GpuShaders.uploadBitmapTexture(bmp, texId)
-                fallbackVideoTex[path] = uploaded
-                val effW = (bmp.width * (1f - cL - cR)).coerceAtLeast(1f)
-                val effH = (bmp.height * (1f - cT - cB)).coerceAtLeast(1f)
-                val fit = min(canvasW / effW, canvasH / effH)
-                drawQuad2D(
-                    texId = uploaded, texMatrix = flipYMatrix,
-                    cx = cx, cy = cy,
-                    drawW = effW * fit * scale * stretchX * transScale,
-                    drawH = effH * fit * scale * stretchY * transScale,
-                    rotDeg = rot, flipH = flipH, flipV = flipV,
-                    cropRect = cropRect, opacity = opacity, wipeProg = wipeProg,
-                    cm = cm, lutId = lutId, lutMix = lutMix,
-                    maskShape = maskShape, maskSize = maskSize, maskInvert = maskInvert,
-                    effectMode = 0, effectAmount = 0f, tintColor = zeroVec4, flashColor = flashVec,
-                    texW = bmp.width, texH = bmp.height,
-                )
+                val bmp = MediaProbe.decodeVideoFrame(path, atUs, imgDim)
+                if (bmp != null) {
+                    val texId = fallbackVideoTex[path] ?: 0
+                    val uploaded = GpuShaders.uploadBitmapTexture(bmp, texId)
+                    fallbackVideoTex[path] = uploaded
+                    val effW = (bmp.width * (1f - cL - cR)).coerceAtLeast(1f)
+                    val effH = (bmp.height * (1f - cT - cB)).coerceAtLeast(1f)
+                    val fit = min(canvasW / effW, canvasH / effH)
+                    drawQuad2D(
+                        texId = uploaded, texMatrix = flipYMatrix,
+                        cx = cx, cy = cy,
+                        drawW = effW * fit * scale * stretchX * transScale,
+                        drawH = effH * fit * scale * stretchY * transScale,
+                        rotDeg = rot, rotX = rotX, rotY = rotY, zOffset = zOffset, use25D = true,
+                        flipH = flipH, flipV = flipV, cropRect = cropRect,
+                        opacity = opacity, wipeProg = wipeProg, cm = cm, lutId = lutId, lutMix = lutMix,
+                        mask = mask, key = keySpec, fx = inlineFx, timeSec = timelineTimeSec,
+                        blendMode = if (useShaderBlend) rawBlend else GpuShaders.BLEND_NORMAL,
+                        backdropTexId = blendBackdrop, flashColor = flashVec,
+                        texW = bmp.width, texH = bmp.height,
+                    )
+                }
             }
         }
+        GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
     }
 
@@ -539,82 +751,515 @@ internal class GpuSceneRenderer(
         clip: JSONObject,
         atNorm: Double,
         localTimeSec: Double,
+        timelineTimeSec: Float,
         w: Int,
         h: Int,
         fontsMap: Map<String, android.graphics.Typeface>,
+        offscreenActive: Boolean,
     ) {
         val clipId = clip.optString("id")
-        val hasKeys = clip.optJSONObject("keyframes")?.let { it.length() > 0 } == true
-        val bucket = if (hasKeys) (atNorm * 60.0).roundToInt() else 0
-        val key = "$clipId|${clip.toString().hashCode()}|$bucket|${w}x$h"
+        val kind = clip.optString("kind")
+        val hasWordReveal = FrameCompositor.findEffectParams(clip, "capcraft.word-reveal") != null
+        val revealBucket = if (hasWordReveal) (localTimeSec * 24.0).roundToInt() else 0
+        val styleHash = if (kind == "shape") {
+            clip.optJSONObject("shape")?.toString()?.hashCode() ?: 0
+        } else {
+            clip.optJSONObject("text")?.toString()?.hashCode() ?: 0
+        }
+        val key = "$clipId|$styleHash|$revealBucket|${w}x$h"
         var entry = overlayTextures[key]
         if (entry == null) {
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
             canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-            if (clip.optString("kind") == "shape") {
-                FrameCompositor.drawShapeClip(canvas, clip, atNorm, w, h)
+            if (kind == "shape") {
+                FrameCompositor.drawShapeClip(canvas, clip, atNorm, w, h, identityTransform = true)
             } else {
-                FrameCompositor.drawTextClip(canvas, clip, atNorm, localTimeSec, w, h, fontsMap)
+                FrameCompositor.drawTextClip(canvas, clip, atNorm, localTimeSec, w, h, fontsMap, identityTransform = true)
             }
             val texId = GpuShaders.uploadBitmapTexture(bmp)
             bmp.recycle()
             entry = OverlayEntry(key, texId, w, h)
             overlayTextures[key] = entry
         }
-        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+
+        val scale = TimelineEngine.valueAt(clip, "scale", atNorm).toFloat()
+        val ox = TimelineEngine.valueAt(clip, "offsetX", atNorm).toFloat()
+        val oy = TimelineEngine.valueAt(clip, "offsetY", atNorm).toFloat()
+        val rot = TimelineEngine.valueAt(clip, "rotation", atNorm).toFloat()
+        val rotX = TimelineEngine.valueAt(clip, "rotateX", atNorm).toFloat()
+        val rotY = TimelineEngine.valueAt(clip, "rotateY", atNorm).toFloat()
+        val zOffset = TimelineEngine.valueAt(clip, "zOffset", atNorm).toFloat()
+        val opacity = TimelineEngine.valueAt(clip, "opacity", atNorm).toFloat().coerceIn(0f, 1f)
+        val stretchX = if (kind == "shape") clip.optDouble("stretchX", 1.0).toFloat() else 1f
+        val stretchY = if (kind == "shape") clip.optDouble("stretchY", 1.0).toFloat() else 1f
+
+        val rawBlend = GpuShaders.blendModeIndex(clip.optString("blend"))
+        val useShaderBlend = offscreenActive && rawBlend != GpuShaders.BLEND_NORMAL
+        val blendBackdrop = if (useShaderBlend) prepareBlendBackdrop(w, h, timelineTimeSec) else 0
+        if (useShaderBlend) GLES20.glDisable(GLES20.GL_BLEND) else applyGlBlendFallback(rawBlend)
+
         drawQuad2D(
             texId = entry.texId, texMatrix = flipYMatrix,
-            cx = w * 0.5f, cy = h * 0.5f, drawW = w.toFloat(), drawH = h.toFloat(),
-            rotDeg = 0f, flipH = false, flipV = false, cropRect = floatArrayOf(0f, 0f, 1f, 1f),
-            opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
-            maskShape = -1, maskSize = 1f, maskInvert = false,
-            effectMode = 0, effectAmount = 0f, tintColor = zeroVec4, flashColor = zeroVec4,
+            cx = (0.5f + ox) * w, cy = (0.5f + oy) * h,
+            drawW = w * scale * stretchX, drawH = h * scale * stretchY,
+            rotDeg = rot, rotX = rotX, rotY = rotY, zOffset = zOffset, use25D = true,
+            flipH = false, flipV = false, cropRect = unitCropRect,
+            opacity = opacity, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
+            mask = MaskSpec(), key = KeySpec(), fx = ClipShaderFx(), timeSec = timelineTimeSec,
+            blendMode = if (useShaderBlend) rawBlend else GpuShaders.BLEND_NORMAL,
+            backdropTexId = blendBackdrop, flashColor = zeroVec4,
             texW = w, texH = h,
         )
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
     }
 
-    private fun drawEffectPass(srcTex: Int, effectId: String, params: JSONObject?, w: Int, h: Int) {
+    private fun drawDynamicLayerGpu(
+        clip: JSONObject,
+        kind: String,
+        atNorm: Double,
+        localTimeSec: Double,
+        timelineTimeSec: Float,
+        canvasW: Int,
+        canvasH: Int,
+        scrubFast: Boolean,
+        offscreenActive: Boolean,
+    ) {
+        val clipId = clip.optString("id")
+        val targetDim = min(max(canvasW, canvasH), effectiveMaxImageDim()).coerceIn(128, 1080)
+        val bmp = when (kind) {
+            "svg" -> {
+                val c = clip.optJSONObject("svg") ?: JSONObject()
+                VectorAnimationEngine.renderSvgBitmap(
+                    sourceKey = c.optString("source").ifBlank { "svg.hud_frame" },
+                    targetSize = targetDim,
+                    localTimeSec = localTimeSec,
+                    animMode = c.optString("anim", "none"),
+                    tintColorHex = c.optString("tint"),
+                    speed = c.optDouble("speed", 1.0),
+                )
+            }
+            "lottie" -> {
+                val c = clip.optJSONObject("lottie") ?: JSONObject()
+                VectorAnimationEngine.renderLottieBitmap(
+                    sourceKey = c.optString("source").ifBlank { "lottie.pulse_ring" },
+                    targetSize = targetDim,
+                    localTimeSec = localTimeSec,
+                    speed = c.optDouble("speed", 1.0),
+                    loop = c.optBoolean("loop", true),
+                    reverse = c.optBoolean("reverse", false),
+                    tintColorHex = c.optString("tint"),
+                    exactMode = exactMode,
+                )
+            }
+            "model3d" -> Filament3DEngine.renderClipBitmap(clip, localTimeSec, targetDim, exactMode = exactMode, scrubFast = scrubFast)
+            else -> ThreeJsBridgeEngine.renderClipBitmap(clip, localTimeSec, targetDim, exactMode = exactMode, scrubFast = scrubFast)
+        } ?: return
+        if (bmp.isRecycled) return
+
+        val slot = dynamicLayerTextures.getOrPut(clipId) { DynamicTexSlot() }
+        val bmpHash = System.identityHashCode(bmp)
+        if (slot.texId == 0 || slot.lastBmpHash != bmpHash || slot.width != bmp.width || slot.height != bmp.height) {
+            slot.texId = GpuShaders.uploadBitmapTexture(bmp, slot.texId)
+            slot.lastBmpHash = bmpHash
+            slot.width = bmp.width
+            slot.height = bmp.height
+        }
+
+        val scale = TimelineEngine.valueAt(clip, "scale", atNorm).toFloat()
+        val ox = TimelineEngine.valueAt(clip, "offsetX", atNorm).toFloat()
+        val oy = TimelineEngine.valueAt(clip, "offsetY", atNorm).toFloat()
+        val rot = TimelineEngine.valueAt(clip, "rotation", atNorm).toFloat()
+        val rotX = TimelineEngine.valueAt(clip, "rotateX", atNorm).toFloat()
+        val rotY = TimelineEngine.valueAt(clip, "rotateY", atNorm).toFloat()
+        val zOffset = TimelineEngine.valueAt(clip, "zOffset", atNorm).toFloat()
+        val opacity = TimelineEngine.valueAt(clip, "opacity", atNorm).toFloat().coerceIn(0f, 1f)
+        val stretchX = clip.optDouble("stretchX", 1.0).toFloat()
+        val stretchY = clip.optDouble("stretchY", 1.0).toFloat()
+        val flipH = clip.optBoolean("flipH", false)
+        val flipV = clip.optBoolean("flipV", false)
+
+        val fit = min(canvasW.toFloat() / slot.width.coerceAtLeast(1), canvasH.toFloat() / slot.height.coerceAtLeast(1))
+        val drawW = slot.width * fit * scale * stretchX
+        val drawH = slot.height * fit * scale * stretchY
+
+        val cm = FrameCompositor.buildColorMatrixForClip(clip)
+        val (lutId, lutMix) = findLutOnClip(clip)
+        val mask = resolveMaskSpec(clip)
+        val keySpec = resolveKeySpec(clip)
+        val inlineFx = resolveInlineShaderFx(clip)
+
+        val rawBlend = GpuShaders.blendModeIndex(clip.optString("blend"))
+        val useShaderBlend = offscreenActive && rawBlend != GpuShaders.BLEND_NORMAL
+        val blendBackdrop = if (useShaderBlend) prepareBlendBackdrop(canvasW, canvasH, timelineTimeSec) else 0
+        if (useShaderBlend) GLES20.glDisable(GLES20.GL_BLEND) else applyGlBlendFallback(rawBlend)
+
+        drawQuad2D(
+            texId = slot.texId, texMatrix = flipYMatrix,
+            cx = (0.5f + ox) * canvasW, cy = (0.5f + oy) * canvasH,
+            drawW = drawW, drawH = drawH,
+            rotDeg = rot, rotX = rotX, rotY = rotY, zOffset = zOffset, use25D = true,
+            flipH = flipH, flipV = flipV, cropRect = unitCropRect,
+            opacity = opacity, wipeProg = 1.1f, cm = cm, lutId = lutId, lutMix = lutMix,
+            mask = mask, key = keySpec, fx = inlineFx, timeSec = timelineTimeSec,
+            blendMode = if (useShaderBlend) rawBlend else GpuShaders.BLEND_NORMAL,
+            backdropTexId = blendBackdrop, flashColor = zeroVec4,
+            texW = slot.width, texH = slot.height,
+        )
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+    }
+
+    /**
+     * Prepares `dstFbo` as an exact copy of the current scene FBO (`activeFbo`) so a shader-blended
+     * overlay only overwrites pixels inside its quad while reading unmodified backdrop pixels.
+     */
+    private fun prepareBlendBackdrop(w: Int, h: Int, timeSec: Float): Int {
+        val backdropTex = fboTexIds[activeFbo]
+        val dstFbo = (activeFbo + 1) % 3
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[dstFbo])
+        GLES20.glViewport(0, 0, w, h)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        drawQuad2D(
+            texId = backdropTex, texMatrix = identityMatrix,
+            cx = w * 0.5f, cy = h * 0.5f, drawW = w.toFloat(), drawH = h.toFloat(),
+            rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+            flipH = false, flipV = false, cropRect = unitCropRect,
+            opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
+            mask = MaskSpec(), key = KeySpec(), fx = ClipShaderFx(), timeSec = timeSec,
+            blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
+            texW = w, texH = h,
+        )
+        activeFbo = dstFbo
+        return backdropTex
+    }
+
+    private fun runSeparableBlurPasses(radiusPx: Float, w: Int, h: Int) {
+        val stepScale = (radiusPx / 4.0f).coerceIn(0.6f, 12.0f)
+        val tmp = (activeFbo + 1) % 3
+        val dst = (activeFbo + 2) % 3
+        GLES20.glDisable(GLES20.GL_BLEND)
+
+        // Horizontal pass
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[tmp])
+        GLES20.glViewport(0, 0, w, h)
+        drawQuad2D(
+            texId = fboTexIds[activeFbo], texMatrix = identityMatrix,
+            cx = w * 0.5f, cy = h * 0.5f, drawW = w.toFloat(), drawH = h.toFloat(),
+            rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+            flipH = false, flipV = false, cropRect = unitCropRect,
+            opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
+            mask = MaskSpec(), key = KeySpec(),
+            fx = ClipShaderFx(mode = GpuShaders.EFFECT_BLUR_SEPARABLE, amount = stepScale, dirX = 1f, dirY = 0f),
+            timeSec = 0f, blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
+            texW = w, texH = h,
+        )
+
+        // Vertical pass
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[dst])
+        GLES20.glViewport(0, 0, w, h)
+        drawQuad2D(
+            texId = fboTexIds[tmp], texMatrix = identityMatrix,
+            cx = w * 0.5f, cy = h * 0.5f, drawW = w.toFloat(), drawH = h.toFloat(),
+            rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+            flipH = false, flipV = false, cropRect = unitCropRect,
+            opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
+            mask = MaskSpec(), key = KeySpec(),
+            fx = ClipShaderFx(mode = GpuShaders.EFFECT_BLUR_SEPARABLE, amount = stepScale, dirX = 0f, dirY = 1f),
+            timeSec = 0f, blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
+            texW = w, texH = h,
+        )
+
+        activeFbo = dst
+        GLES20.glEnable(GLES20.GL_BLEND)
+    }
+
+    private fun runBloomPasses(
+        threshold: Float,
+        radiusPx: Float,
+        amount: Float,
+        tint: FloatArray,
+        w: Int,
+        h: Int,
+    ) {
+        val origTex = fboTexIds[activeFbo]
+        val t1 = (activeFbo + 1) % 3
+        val t2 = (activeFbo + 2) % 3
+        val stepScale = (radiusPx / 4.0f).coerceIn(0.8f, 10.0f)
+        GLES20.glDisable(GLES20.GL_BLEND)
+
+        // Pass 1: Bright-pass threshold extract -> t1
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[t1])
+        GLES20.glViewport(0, 0, w, h)
+        drawQuad2D(
+            texId = origTex, texMatrix = identityMatrix,
+            cx = w * 0.5f, cy = h * 0.5f, drawW = w.toFloat(), drawH = h.toFloat(),
+            rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+            flipH = false, flipV = false, cropRect = unitCropRect,
+            opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
+            mask = MaskSpec(), key = KeySpec(),
+            fx = ClipShaderFx(
+                mode = GpuShaders.EFFECT_BRIGHT_EXTRACT,
+                amount = 1.25f,
+                params = floatArrayOf(threshold, 0f, 0f, 0f),
+                tint = tint,
+            ),
+            timeSec = 0f, blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
+            texW = w, texH = h,
+        )
+
+        // Pass 2: Blur H -> t2
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[t2])
+        drawQuad2D(
+            texId = fboTexIds[t1], texMatrix = identityMatrix,
+            cx = w * 0.5f, cy = h * 0.5f, drawW = w.toFloat(), drawH = h.toFloat(),
+            rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+            flipH = false, flipV = false, cropRect = unitCropRect,
+            opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
+            mask = MaskSpec(), key = KeySpec(),
+            fx = ClipShaderFx(mode = GpuShaders.EFFECT_BLUR_SEPARABLE, amount = stepScale, dirX = 1f, dirY = 0f),
+            timeSec = 0f, blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
+            texW = w, texH = h,
+        )
+
+        // Pass 3: Blur V -> t1
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[t1])
+        drawQuad2D(
+            texId = fboTexIds[t2], texMatrix = identityMatrix,
+            cx = w * 0.5f, cy = h * 0.5f, drawW = w.toFloat(), drawH = h.toFloat(),
+            rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+            flipH = false, flipV = false, cropRect = unitCropRect,
+            opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
+            mask = MaskSpec(), key = KeySpec(),
+            fx = ClipShaderFx(mode = GpuShaders.EFFECT_BLUR_SEPARABLE, amount = stepScale, dirX = 0f, dirY = 1f),
+            timeSec = 0f, blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
+            texW = w, texH = h,
+        )
+
+        // Pass 4: Composite blurred glow + crisp original -> t2
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[t2])
+        drawQuad2D(
+            texId = fboTexIds[t1], texMatrix = identityMatrix,
+            cx = w * 0.5f, cy = h * 0.5f, drawW = w.toFloat(), drawH = h.toFloat(),
+            rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+            flipH = false, flipV = false, cropRect = unitCropRect,
+            opacity = 1f, wipeProg = 1.1f, cm = null, lutId = null, lutMix = 0f,
+            mask = MaskSpec(), key = KeySpec(),
+            fx = ClipShaderFx(mode = GpuShaders.EFFECT_BLOOM_COMPOSITE, amount = amount),
+            timeSec = 0f, blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = origTex, flashColor = zeroVec4,
+            texW = w, texH = h,
+        )
+
+        activeFbo = t2
+        GLES20.glEnable(GLES20.GL_BLEND)
+    }
+
+    private fun runPostEffectPass(
+        effectId: String,
+        params: JSONObject?,
+        timeSec: Float,
+        w: Int,
+        h: Int,
+        deferMultiPass: Boolean,
+    ) {
         val lut = EngineCatalogue.lut(effectId)
         val cm = if (lut == null) FrameCompositor.presetColorMatrix(effectId, params) else null
         val lutMix = if (lut != null) ((params?.optDouble("intensity", 100.0) ?: 100.0) / 100.0).toFloat().coerceIn(0f, 1f) else 0f
-        var mode = 0
-        var amount = 0f
-        var tint = zeroVec4
-        if (lut == null && cm == null) {
-            val id = effectId.lowercase()
+
+        val id = effectId.lowercase()
+        if (!deferMultiPass && lut == null && cm == null) {
             when {
-                "vignette" in id -> {
-                    mode = 1
-                    amount = ((params?.optDouble("strength", 60.0) ?: 60.0) / 100.0).toFloat().coerceIn(0.1f, 1f)
+                "gaussian-blur" in id || "blur" in id || "soft" in id -> {
+                    val r = (params?.optDouble("radius", 14.0) ?: 14.0).toFloat().coerceIn(2f, 50f)
+                    runSeparableBlurPasses(r, w, h)
+                    return
                 }
-                "blur" in id || "soft" in id -> { mode = 2; amount = 4f }
-                "glow" in id || "bloom" in id || "dream" in id -> { mode = 3; amount = 5f }
-                "pixel" in id || "mosaic" in id -> { mode = 4; amount = 1f }
-                else -> {
-                    val hash = (id.hashCode() and 0xFF)
-                    mode = 5
-                    tint = floatArrayOf(
-                        (100 + (hash % 120)) / 255f,
-                        (110 + ((hash * 3) % 100)) / 255f,
-                        (120 + ((hash * 7) % 110)) / 255f,
-                        32f / 255f,
-                    )
+                "glow" in id || "bloom" in id || "dream" in id -> {
+                    val amt = ((params?.optDouble("amount", 50.0) ?: 50.0) / 100.0).toFloat().coerceIn(0.1f, 1.5f)
+                    val speed = (params?.optDouble("speed", 0.0) ?: 0.0).toFloat()
+                    val pulse = if ("pulse" in id && speed > 0f) (0.75f + 0.25f * sin(timeSec * speed * 2f * PI.toFloat())) else 1f
+                    runBloomPasses(threshold = 0.52f, radiusPx = 18f, amount = amt * pulse, tint = zeroVec4, w = w, h = h)
+                    return
+                }
+                "halation" in id -> {
+                    val thr = ((params?.optDouble("threshold", 55.0) ?: 55.0) / 100.0).toFloat().coerceIn(0.2f, 0.95f)
+                    val rad = (params?.optDouble("radius", 22.0) ?: 22.0).toFloat().coerceIn(4f, 60f)
+                    val amt = ((params?.optDouble("amount", 45.0) ?: 45.0) / 100.0).toFloat().coerceIn(0.05f, 1.2f)
+                    runBloomPasses(threshold = thr, radiusPx = rad, amount = amt, tint = floatArrayOf(1.0f, 0.36f, 0.16f, 0.85f), w = w, h = h)
+                    return
+                }
+                "corona" in id -> {
+                    val thr = ((params?.optDouble("threshold", 60.0) ?: 60.0) / 100.0).toFloat().coerceIn(0.2f, 0.95f)
+                    val rad = (params?.optDouble("radius", 18.0) ?: 18.0).toFloat().coerceIn(4f, 60f)
+                    val amt = ((params?.optDouble("amount", 55.0) ?: 55.0) / 100.0).toFloat().coerceIn(0.05f, 1.2f)
+                    runBloomPasses(threshold = thr, radiusPx = rad, amount = amt, tint = floatArrayOf(0.55f, 0.82f, 1.0f, 0.78f), w = w, h = h)
+                    return
                 }
             }
         }
+
+        val fx = if (lut == null && cm == null) mapEffectIdToShader(id, params) else ClipShaderFx()
+        val srcTex = fboTexIds[activeFbo]
+        val nextFbo = (activeFbo + 1) % 3
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[nextFbo])
+        GLES20.glViewport(0, 0, w, h)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glDisable(GLES20.GL_BLEND)
         drawQuad2D(
             texId = srcTex, texMatrix = identityMatrix,
             cx = w * 0.5f, cy = h * 0.5f, drawW = w.toFloat(), drawH = h.toFloat(),
-            rotDeg = 0f, flipH = false, flipV = false, cropRect = floatArrayOf(0f, 0f, 1f, 1f),
+            rotDeg = 0f, rotX = 0f, rotY = 0f, zOffset = 0f, use25D = false,
+            flipH = false, flipV = false, cropRect = unitCropRect,
             opacity = 1f, wipeProg = 1.1f, cm = cm,
             lutId = if (lut != null) effectId else null, lutMix = lutMix,
-            maskShape = -1, maskSize = 1f, maskInvert = false,
-            effectMode = mode, effectAmount = amount, tintColor = tint, flashColor = zeroVec4,
+            mask = MaskSpec(), key = KeySpec(), fx = fx, timeSec = timeSec,
+            blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
             texW = w, texH = h,
         )
         GLES20.glEnable(GLES20.GL_BLEND)
+        activeFbo = nextFbo
+    }
+
+    private fun mapEffectIdToShader(idLower: String, params: JSONObject?): ClipShaderFx = when {
+        "vignette" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_VIGNETTE,
+            amount = ((params?.optDouble("strength", 60.0) ?: 60.0) / 100.0).toFloat().coerceIn(0.1f, 1f),
+        )
+        "sharpen" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_SHARPEN,
+            amount = (params?.optDouble("amount", 1.0) ?: 1.0).toFloat().coerceIn(0.1f, 3.0f),
+        )
+        "chromatic" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_CHROMATIC,
+            amount = (params?.optDouble("shift", 6.0) ?: 6.0).toFloat().coerceIn(1f, 28f),
+        )
+        "motion-blur" in idLower -> {
+            val angRad = Math.toRadians(params?.optDouble("angle", 0.0) ?: 0.0)
+            ClipShaderFx(
+                mode = GpuShaders.EFFECT_MOTION_BLUR,
+                amount = (params?.optDouble("length", 18.0) ?: 18.0).toFloat().coerceIn(2f, 60f),
+                dirX = cos(angRad).toFloat(),
+                dirY = sin(angRad).toFloat(),
+            )
+        }
+        "glitch" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_GLITCH,
+            amount = ((params?.optDouble("amount", 50.0) ?: 50.0) / 100.0).toFloat().coerceIn(0.05f, 1f),
+        )
+        "vhs" in idLower || "crt" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_VHS_CRT,
+            amount = ((params?.optDouble("amount", params.optDouble("bleed", 60.0)) ?: 60.0) / 100.0).toFloat().coerceIn(0.1f, 1f),
+        )
+        "grain" in idLower || "old-film" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_GRAIN,
+            amount = ((params?.optDouble("grain", params.optDouble("amount", 22.0)) ?: 22.0) / 100.0).toFloat().coerceIn(0.03f, 0.6f),
+        )
+        "fisheye" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_FISHEYE,
+            amount = ((params?.optDouble("strength", 50.0) ?: 50.0) / 100.0).toFloat().coerceIn(0.05f, 1f),
+        )
+        "wave" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_WAVE,
+            amount = (params?.optDouble("amount", 16.0) ?: 16.0).toFloat().coerceIn(1f, 60f),
+        )
+        "kaleidoscope" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_KALEIDOSCOPE,
+            amount = (params?.optDouble("segments", 6.0) ?: 6.0).toFloat().coerceIn(3f, 12f),
+        )
+        "posterize" in idLower || "comic" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_POSTERIZE,
+            amount = (params?.optDouble("levels", 4.0) ?: 4.0).toFloat().coerceIn(2f, 8f),
+        )
+        "invert" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_INVERT,
+            amount = ((params?.optDouble("amount", 100.0) ?: 100.0) / 100.0).toFloat().coerceIn(0f, 1f),
+        )
+        "halftone" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_HALFTONE,
+            amount = (params?.optDouble("size", 8.0) ?: 8.0).toFloat().coerceIn(4f, 40f),
+        )
+        "rainbow" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_RAINBOW,
+            amount = ((params?.optDouble("amount", 60.0) ?: 60.0) / 100.0).toFloat().coerceIn(0.1f, 1f),
+        )
+        "mirror" in idLower -> ClipShaderFx(mode = GpuShaders.EFFECT_MIRROR_SPLIT, amount = 1f)
+        "split-screen" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_MIRROR_SPLIT,
+            amount = (params?.optDouble("panels", 3.0) ?: 3.0).toFloat().coerceIn(2f, 6f),
+        )
+        "blur" in idLower || "soft" in idLower -> ClipShaderFx(mode = GpuShaders.EFFECT_BLUR_FAST, amount = 4f)
+        "glow" in idLower || "bloom" in idLower || "dream" in idLower -> ClipShaderFx(mode = GpuShaders.EFFECT_GLOW_FAST, amount = 5f)
+        "pixel" in idLower || "mosaic" in idLower -> ClipShaderFx(
+            mode = GpuShaders.EFFECT_PIXELATE,
+            amount = (64f - (params?.optDouble("size", 16.0) ?: 16.0).toFloat() * 0.7f).coerceIn(10f, 48f),
+        )
+        else -> {
+            val hash = (idLower.hashCode() and 0xFF)
+            ClipShaderFx(
+                mode = GpuShaders.EFFECT_TINT,
+                tint = floatArrayOf(
+                    (100 + (hash % 120)) / 255f,
+                    (110 + ((hash * 3) % 100)) / 255f,
+                    (120 + ((hash * 7) % 110)) / 255f,
+                    32f / 255f,
+                ),
+            )
+        }
+    }
+
+    private fun resolveInlineShaderFx(clip: JSONObject): ClipShaderFx {
+        val ve = clip.optJSONArray("videoEffects") ?: return ClipShaderFx()
+        for (i in 0 until ve.length()) {
+            val o = ve.optJSONObject(i) ?: continue
+            val id = o.optString("id").lowercase()
+            if (id in INLINE_SKIP_IDS) continue
+            val p = o.optJSONObject("params")
+            if (EngineCatalogue.lut(o.optString("id")) != null) continue
+            if (FrameCompositor.presetColorMatrix(o.optString("id"), p) != null) continue
+            return mapEffectIdToShader(id, p)
+        }
+        return ClipShaderFx()
+    }
+
+    private fun resolveMaskSpec(clip: JSONObject): MaskSpec {
+        val p = FrameCompositor.findEffectParams(clip, "concat.mask") ?: return MaskSpec()
+        val shape = p.optInt("shape", 2)
+        val cx = (p.optDouble("x", 50.0).toFloat() / 100f).coerceIn(0f, 1f)
+        val cy = (p.optDouble("y", 50.0).toFloat() / 100f).coerceIn(0f, 1f)
+        val legacySize = p.optDouble("size", 0.6).toFloat() * 100f
+        val hw = ((p.optDouble("width", legacySize.toDouble()).toFloat() / 100f) * 0.5f).coerceAtLeast(0.02f)
+        val hh = ((p.optDouble("height", legacySize.toDouble()).toFloat() / 100f) * 0.5f).coerceAtLeast(0.02f)
+        val rotRad = Math.toRadians(p.optDouble("rotation", 0.0)).toFloat()
+        val feather = (p.optDouble("feather", 0.0).toFloat() / 100f).coerceIn(0f, 1f)
+        val round = (p.optDouble("round", 0.0).toFloat() / 100f).coerceIn(0f, 1f)
+        val invert = if (p.optBoolean("invert", false) || p.optDouble("invert", 0.0) >= 0.5) 1f else 0f
+        return MaskSpec(
+            shape = shape,
+            rect = floatArrayOf(cx, cy, hw, hh),
+            extra = floatArrayOf(rotRad, feather, round, invert),
+        )
+    }
+
+    private fun resolveKeySpec(clip: JSONObject): KeySpec {
+        FrameCompositor.findEffectParams(clip, "concat.chroma-key")?.let { p ->
+            val rawCol = p.optDouble("color", 11616511.0).toLong().toInt()
+            val r = Color.red(rawCol) / 255f
+            val g = Color.green(rawCol) / 255f
+            val b = Color.blue(rawCol) / 255f
+            val sim = (p.optDouble("similarity", 30.0).toFloat() / 100f).coerceIn(0.02f, 0.95f)
+            val soft = (p.optDouble("softness", 10.0).toFloat() / 100f).coerceIn(0.01f, 0.65f)
+            val spill = (p.optDouble("spill", 50.0).toFloat() / 100f).coerceIn(0f, 1f)
+            return KeySpec(mode = 1, color = floatArrayOf(r, g, b, 1f), params = floatArrayOf(sim, soft, spill, 0f))
+        }
+        FrameCompositor.findEffectParams(clip, "concat.luma-key")?.let { p ->
+            val thr = (p.optDouble("threshold", 10.0).toFloat() / 100f).coerceIn(0.01f, 0.98f)
+            val soft = (p.optDouble("softness", 10.0).toFloat() / 100f).coerceIn(0.01f, 0.5f)
+            val inv = if (p.optDouble("invert", 0.0) >= 0.5 || p.optBoolean("invert", false)) 1f else 0f
+            return KeySpec(mode = 2, params = floatArrayOf(thr, soft, inv, 0f))
+        }
+        return KeySpec()
     }
 
     private fun findLutOnClip(clip: JSONObject): Pair<String?, Float> {
@@ -656,56 +1301,89 @@ internal class GpuSceneRenderer(
         return (texId to (bmp.width to bmp.height)).also { imageTextures[key] = it }
     }
 
+    private fun applyGlBlendFallback(mode: Int) {
+        when (mode) {
+            GpuShaders.BLEND_MULTIPLY -> GLES20.glBlendFunc(GLES20.GL_DST_COLOR, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            GpuShaders.BLEND_SCREEN -> GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_COLOR)
+            GpuShaders.BLEND_ADD -> GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE)
+            else -> GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        }
+    }
+
     private fun drawQuad2D(
         texId: Int, texMatrix: FloatArray, cx: Float, cy: Float, drawW: Float, drawH: Float,
-        rotDeg: Float, flipH: Boolean, flipV: Boolean, cropRect: FloatArray,
+        rotDeg: Float, rotX: Float, rotY: Float, zOffset: Float, use25D: Boolean,
+        flipH: Boolean, flipV: Boolean, cropRect: FloatArray,
         opacity: Float, wipeProg: Float, cm: ColorMatrix?, lutId: String?, lutMix: Float,
-        maskShape: Int, maskSize: Float, maskInvert: Boolean,
-        effectMode: Int, effectAmount: Float, tintColor: FloatArray, flashColor: FloatArray,
+        mask: MaskSpec, key: KeySpec, fx: ClipShaderFx, timeSec: Float,
+        blendMode: Int, backdropTexId: Int, flashColor: FloatArray,
         texW: Int, texH: Int,
     ) {
         val prog = prog2D ?: return
         drawQuadInternal(
             prog, GLES20.GL_TEXTURE_2D, texId, texMatrix,
-            cx, cy, drawW, drawH, rotDeg, flipH, flipV, cropRect,
-            opacity, wipeProg, cm, lutId, lutMix, maskShape, maskSize, maskInvert,
-            effectMode, effectAmount, tintColor, flashColor, texW, texH,
+            cx, cy, drawW, drawH, rotDeg, rotX, rotY, zOffset, use25D, flipH, flipV, cropRect,
+            opacity, wipeProg, cm, lutId, lutMix, mask, key, fx, timeSec,
+            blendMode, backdropTexId, flashColor, texW, texH,
         )
     }
 
     private fun drawQuadOes(
         texId: Int, texMatrix: FloatArray, cx: Float, cy: Float, drawW: Float, drawH: Float,
-        rotDeg: Float, flipH: Boolean, flipV: Boolean, cropRect: FloatArray,
+        rotDeg: Float, rotX: Float, rotY: Float, zOffset: Float, use25D: Boolean,
+        flipH: Boolean, flipV: Boolean, cropRect: FloatArray,
         opacity: Float, wipeProg: Float, cm: ColorMatrix?, lutId: String?, lutMix: Float,
-        maskShape: Int, maskSize: Float, maskInvert: Boolean,
-        effectMode: Int, effectAmount: Float, flashColor: FloatArray,
+        mask: MaskSpec, key: KeySpec, fx: ClipShaderFx, timeSec: Float,
+        blendMode: Int, backdropTexId: Int, flashColor: FloatArray,
         texW: Int, texH: Int,
     ) {
         val prog = progOes ?: return
         drawQuadInternal(
             prog, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId, texMatrix,
-            cx, cy, drawW, drawH, rotDeg, flipH, flipV, cropRect,
-            opacity, wipeProg, cm, lutId, lutMix, maskShape, maskSize, maskInvert,
-            effectMode, effectAmount, zeroVec4, flashColor, texW, texH,
+            cx, cy, drawW, drawH, rotDeg, rotX, rotY, zOffset, use25D, flipH, flipV, cropRect,
+            opacity, wipeProg, cm, lutId, lutMix, mask, key, fx, timeSec,
+            blendMode, backdropTexId, flashColor, texW, texH,
         )
     }
 
     private fun drawQuadInternal(
         prog: GpuShaders.Program, target: Int, texId: Int, texMatrix: FloatArray,
         cx: Float, cy: Float, drawW: Float, drawH: Float,
-        rotDeg: Float, flipH: Boolean, flipV: Boolean, cropRect: FloatArray,
+        rotDeg: Float, rotX: Float, rotY: Float, zOffset: Float, use25D: Boolean,
+        flipH: Boolean, flipV: Boolean, cropRect: FloatArray,
         opacity: Float, wipeProg: Float, cm: ColorMatrix?, lutId: String?, lutMix: Float,
-        maskShape: Int, maskSize: Float, maskInvert: Boolean,
-        effectMode: Int, effectAmount: Float, tintColor: FloatArray, flashColor: FloatArray,
+        mask: MaskSpec, key: KeySpec, fx: ClipShaderFx, timeSec: Float,
+        blendMode: Int, backdropTexId: Int, flashColor: FloatArray,
         texW: Int, texH: Int,
     ) {
         GLES20.glUseProgram(prog.id)
 
         Matrix.setIdentityM(modelMatrix, 0)
-        Matrix.translateM(modelMatrix, 0, cx, cy, 0f)
-        if (rotDeg != 0f) Matrix.rotateM(modelMatrix, 0, rotDeg, 0f, 0f, 1f)
-        Matrix.scaleM(modelMatrix, 0, drawW * if (flipH) -1f else 1f, drawH * if (flipV) -1f else 1f, 1f)
-        Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, modelMatrix, 0)
+        if (use25D) {
+            val vw = curVpW.coerceAtLeast(2).toFloat()
+            val vh = curVpH.coerceAtLeast(2).toFloat()
+            val camDist = max(vw, vh) * 1.45f
+            val localX = (cx - vw * 0.5f - camPanX * vw) * camZoom
+            val localY = (cy - vh * 0.5f - camPanY * vh) * camZoom
+            val zShift = zOffset * min(vw, vh) * 0.4f
+            if (camRot != 0f) Matrix.rotateM(modelMatrix, 0, camRot, 0f, 0f, 1f)
+            Matrix.translateM(modelMatrix, 0, localX, localY, -camDist + zShift)
+            if (rotX != 0f) Matrix.rotateM(modelMatrix, 0, rotX, 1f, 0f, 0f)
+            if (rotY != 0f) Matrix.rotateM(modelMatrix, 0, rotY, 0f, 1f, 0f)
+            if (rotDeg != 0f) Matrix.rotateM(modelMatrix, 0, rotDeg, 0f, 0f, 1f)
+            Matrix.scaleM(
+                modelMatrix, 0,
+                drawW * camZoom * if (flipH) -1f else 1f,
+                drawH * camZoom * if (flipV) -1f else 1f,
+                1f,
+            )
+            Matrix.multiplyMM(mvpMatrix, 0, projPersp, 0, modelMatrix, 0)
+        } else {
+            Matrix.translateM(modelMatrix, 0, cx, cy, 0f)
+            if (rotDeg != 0f) Matrix.rotateM(modelMatrix, 0, rotDeg, 0f, 0f, 1f)
+            Matrix.scaleM(modelMatrix, 0, drawW * if (flipH) -1f else 1f, drawH * if (flipV) -1f else 1f, 1f)
+            Matrix.multiplyMM(mvpMatrix, 0, projOrtho, 0, modelMatrix, 0)
+        }
 
         GLES20.glUniformMatrix4fv(prog.uMvpMatrix, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(prog.uTexMatrix, 1, false, texMatrix, 0)
@@ -730,15 +1408,25 @@ internal class GpuSceneRenderer(
         }
 
         val lutPair = if (lutId != null && lutMix > 0.001f) {
-            lutTextures[lutId] ?: EngineCatalogue.lut(lutId)?.let { lut ->
-                (GpuShaders.uploadLutTexture(lut) to lut.size).also { lutTextures[lutId] = it }
+            if (prog.usesEs3) {
+                lutTextures3D[lutId] ?: EngineCatalogue.lut(lutId)?.let { lut ->
+                    (GpuShaders.uploadLutTexture3D(lut) to lut.size).also { lutTextures3D[lutId] = it }
+                }
+            } else {
+                lutTextures2D[lutId] ?: EngineCatalogue.lut(lutId)?.let { lut ->
+                    (GpuShaders.uploadLutTexture2D(lut) to lut.size).also { lutTextures2D[lutId] = it }
+                }
             }
         } else null
 
+        GLES20.glUniform1i(prog.uLutTex, 1)
         if (lutPair != null) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutPair.first)
-            GLES20.glUniform1i(prog.uLutTex, 1)
+            if (prog.usesEs3) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutPair.first)
+            } else {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutPair.first)
+            }
             GLES20.glUniform1f(prog.uLutSize, lutPair.second.toFloat())
             GLES20.glUniform1f(prog.uLutMix, lutMix)
         } else {
@@ -746,14 +1434,28 @@ internal class GpuSceneRenderer(
             GLES20.glUniform1f(prog.uLutSize, 2f)
         }
 
-        GLES20.glUniform1i(prog.uMaskShape, maskShape)
-        GLES20.glUniform1f(prog.uMaskSize, maskSize)
-        GLES20.glUniform1i(prog.uMaskInvert, if (maskInvert) 1 else 0)
+        GLES20.glUniform1i(prog.uBackdropTex, 2)
+        if (backdropTexId != 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, backdropTexId)
+        }
 
-        GLES20.glUniform1i(prog.uEffectMode, effectMode)
-        GLES20.glUniform1f(prog.uEffectAmount, effectAmount)
+        GLES20.glUniform1i(prog.uMaskShape, mask.shape)
+        GLES20.glUniform4fv(prog.uMaskRect, 1, mask.rect, 0)
+        GLES20.glUniform4fv(prog.uMaskExtra, 1, mask.extra, 0)
+
+        GLES20.glUniform1i(prog.uKeyMode, key.mode)
+        GLES20.glUniform4fv(prog.uKeyColor, 1, key.color, 0)
+        GLES20.glUniform4fv(prog.uKeyParams, 1, key.params, 0)
+
+        GLES20.glUniform1i(prog.uEffectMode, fx.mode)
+        GLES20.glUniform1f(prog.uEffectAmount, fx.amount)
+        GLES20.glUniform2f(prog.uEffectDir, fx.dirX, fx.dirY)
+        GLES20.glUniform4fv(prog.uEffectParams, 1, fx.params, 0)
+        GLES20.glUniform1f(prog.uTimeSec, timeSec)
+        GLES20.glUniform1i(prog.uBlendMode, blendMode)
         GLES20.glUniform2f(prog.uTexelSize, 1f / texW.coerceAtLeast(1), 1f / texH.coerceAtLeast(1))
-        GLES20.glUniform4fv(prog.uTintColor, 1, tintColor, 0)
+        GLES20.glUniform4fv(prog.uTintColor, 1, fx.tint, 0)
         GLES20.glUniform4fv(prog.uFlashColor, 1, flashColor, 0)
 
         posBuf.position(0)
@@ -765,6 +1467,21 @@ internal class GpuSceneRenderer(
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(prog.aPos)
         GLES20.glDisableVertexAttribArray(prog.aTexCoord)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(target, 0)
+    }
+
+    private companion object {
+        val INLINE_SKIP_IDS = setOf(
+            "concat.adjust",
+            "capcraft.adjust-plus",
+            "concat.mask",
+            "concat.chroma-key",
+            "concat.luma-key",
+            "capcraft.shake",
+            "capcraft.pulse",
+            "capcraft.swing",
+            "capcraft.zoom-in",
+        )
     }
 }

@@ -47,7 +47,11 @@ internal class GpuPreviewRenderer(
     private var surfaceH = 0
     private var glReady = false
 
-    private val scene = GpuSceneRenderer(maxDecoders = 3, maxImageDimCap = 720, exactMode = false)
+    private val scene = GpuSceneRenderer(
+        maxDecoders = AutoAdaptiveGovernor.budgets().maxPreviewDecoders,
+        maxImageDimCap = AutoAdaptiveGovernor.budgets().maxPreviewImageDim,
+        exactMode = false,
+    )
 
     @Volatile private var pending: RenderRequest? = null
     @Volatile private var drawScheduled = false
@@ -58,7 +62,7 @@ internal class GpuPreviewRenderer(
     @Volatile private var playingFpsNum: Long = 30L
     @Volatile private var playingFpsDen: Long = 1L
     private var lastPlayedFrame: Long = -1L
-    private var playTickScheduled: Boolean = false
+    private val playTickRunnable = Runnable { runPlaybackTick() }
 
     fun requestRender(doc: JSONObject, timeUs: Long, motion: Motion, captureStill: Boolean = false) {
         if (released) return
@@ -74,34 +78,31 @@ internal class GpuPreviewRenderer(
         val safeNum = fpsNum.coerceAtLeast(1L)
         val safeDen = fpsDen.coerceAtLeast(1L)
         val rawFps = safeNum.toDouble() / safeDen.toDouble()
-        val (num, den) = if (rawFps > 30.5) 30L to 1L else safeNum to safeDen
+        val capFps = AutoAdaptiveGovernor.budgets().previewFpsCap.toLong().coerceIn(24L, 60L)
+        val (num, den) = if (rawFps > capFps + 0.5) capFps to 1L else safeNum to safeDen
         handler.post {
+            handler.removeCallbacks(playTickRunnable)
             playingDoc = doc
             playingFpsNum = num
             playingFpsDen = den
             lastPlayedFrame = -1L
-            if (!playTickScheduled) {
-                playTickScheduled = true
-                handler.post { runPlaybackTick() }
-            }
+            handler.post(playTickRunnable)
         }
     }
 
     fun stopPlaybackLoop() {
         playingDoc = null
         handler.post {
-            playTickScheduled = false
+            handler.removeCallbacks(playTickRunnable)
             lastPlayedFrame = -1L
         }
     }
 
     private fun runPlaybackTick() {
-        playTickScheduled = false
         val doc = playingDoc
         if (released || doc == null || !PlaybackEngine.isPlaying()) return
         if (!glReady || surfaceW <= 0 || surfaceH <= 0) {
-            playTickScheduled = true
-            handler.postDelayed({ runPlaybackTick() }, 16L)
+            handler.postDelayed(playTickRunnable, 16L)
             return
         }
 
@@ -113,10 +114,15 @@ internal class GpuPreviewRenderer(
             lastPlayedFrame = frame
             val targetUs = (4 * frame + 1) * den * 1_000_000L / (4 * num)
             if (EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
-                val t0 = android.os.SystemClock.uptimeMillis()
+                val t0 = SystemClock.uptimeMillis()
                 scene.renderFrame(doc, targetUs, surfaceW, surfaceH, Motion.PLAYING)
                 EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-                PerfLog.recordPreviewFrame(android.os.SystemClock.uptimeMillis() - t0, Motion.PLAYING, surfaceW, surfaceH)
+                val elapsedMs = SystemClock.uptimeMillis() - t0
+                PerfLog.recordPreviewFrame(elapsedMs, Motion.PLAYING, surfaceW, surfaceH)
+                AutoAdaptiveGovernor.recordFrameTime(elapsedMs, Motion.PLAYING, scene.lastActiveLayerCount)
+                if (frame % 60L == 0L) AutoAdaptiveGovernor.refreshThermalStatus()
+            } else {
+                PerfLog.w("Preview", "eglMakeCurrent failed during playback tick")
             }
         }
 
@@ -124,11 +130,10 @@ internal class GpuPreviewRenderer(
             val nextFrameStartUs = (frame + 1) * den * 1_000_000L / num
             val nowUs = PlaybackEngine.currentPositionUs()
             val waitMs = ((nextFrameStartUs - nowUs) / 1000L).coerceIn(0L, 12L)
-            playTickScheduled = true
             if (waitMs <= 1L) {
-                handler.post { runPlaybackTick() }
+                handler.post(playTickRunnable)
             } else {
-                handler.postDelayed({ runPlaybackTick() }, waitMs)
+                handler.postDelayed(playTickRunnable, waitMs)
             }
         }
     }
@@ -187,7 +192,16 @@ internal class GpuPreviewRenderer(
             val ver = IntArray(2)
             if (!EGL14.eglInitialize(disp, ver, 0, ver, 1)) return
 
-            val attribs = intArrayOf(
+            val es3Bit = 0x0040 // EGLExt.EGL_OPENGL_ES3_BIT_KHR
+            val attribs3 = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, es3Bit,
+                EGL14.EGL_NONE,
+            )
+            val attribs2 = intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
                 EGL14.EGL_BLUE_SIZE, 8,
@@ -197,16 +211,29 @@ internal class GpuPreviewRenderer(
             )
             val configs = arrayOfNulls<EGLConfig>(1)
             val num = IntArray(1)
-            if (!EGL14.eglChooseConfig(disp, attribs, 0, configs, 0, 1, num, 0) || num[0] <= 0) return
-            val cfg = configs[0] ?: return
+            var tryEs3 = EGL14.eglChooseConfig(disp, attribs3, 0, configs, 0, 1, num, 0) && num[0] > 0 && configs[0] != null
+            if (!tryEs3) {
+                if (!EGL14.eglChooseConfig(disp, attribs2, 0, configs, 0, 1, num, 0) || num[0] <= 0) return
+            }
+            var cfg = configs[0] ?: return
 
-            val ctx = EGL14.eglCreateContext(
-                disp,
-                cfg,
-                EGL14.EGL_NO_CONTEXT,
-                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE),
-                0,
-            )
+            var ctx = if (tryEs3) {
+                EGL14.eglCreateContext(
+                    disp, cfg, EGL14.EGL_NO_CONTEXT,
+                    intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0,
+                )
+            } else {
+                EGL14.EGL_NO_CONTEXT
+            }
+            if (ctx == EGL14.EGL_NO_CONTEXT) {
+                tryEs3 = false
+                if (!EGL14.eglChooseConfig(disp, attribs2, 0, configs, 0, 1, num, 0) || num[0] <= 0) return
+                cfg = configs[0] ?: return
+                ctx = EGL14.eglCreateContext(
+                    disp, cfg, EGL14.EGL_NO_CONTEXT,
+                    intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0,
+                )
+            }
             if (ctx == EGL14.EGL_NO_CONTEXT) return
 
             val surf = EGL14.eglCreateWindowSurface(disp, cfg, surface, intArrayOf(EGL14.EGL_NONE), 0)
@@ -223,13 +250,16 @@ internal class GpuPreviewRenderer(
             eglDisplay = disp
             eglContext = ctx
             eglSurface = surf
-            scene.initGl()
-            PerfLog.setGlInfo(
-                GLES20.glGetString(GLES20.GL_VENDOR),
-                GLES20.glGetString(GLES20.GL_RENDERER),
-                GLES20.glGetString(GLES20.GL_VERSION),
-            )
-            PerfLog.i("Preview", "surface ready ${surfaceW}x${surfaceH}")
+            val vendor = GLES20.glGetString(GLES20.GL_VENDOR)
+            val rendererStr = GLES20.glGetString(GLES20.GL_RENDERER)
+            val versionStr = GLES20.glGetString(GLES20.GL_VERSION)
+            val maxTex = IntArray(1)
+            GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTex, 0)
+            val es3Active = tryEs3 && (versionStr?.contains("ES 3", ignoreCase = true) == true)
+            scene.initGl(es3Supported = es3Active)
+            PerfLog.setGlInfo(vendor, rendererStr, versionStr)
+            AutoAdaptiveGovernor.updateGpuInfo(vendor, rendererStr, versionStr, maxTex[0])
+            PerfLog.i("Preview", "surface ready ${surfaceW}x${surfaceH} es3=$es3Active ($versionStr)")
             glReady = true
         } catch (t: Throwable) {
             PerfLog.w("Preview", "initEgl failed", t)
@@ -269,7 +299,9 @@ internal class GpuPreviewRenderer(
         val t0 = SystemClock.uptimeMillis()
         scene.renderFrame(req.doc, req.timeUs, surfaceW, surfaceH, req.motion)
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-        PerfLog.recordPreviewFrame(SystemClock.uptimeMillis() - t0, req.motion, surfaceW, surfaceH)
+        val elapsedMs = SystemClock.uptimeMillis() - t0
+        PerfLog.recordPreviewFrame(elapsedMs, req.motion, surfaceW, surfaceH)
+        AutoAdaptiveGovernor.recordFrameTime(elapsedMs, req.motion, scene.lastActiveLayerCount)
 
         if (req.motion == Motion.STILL && req.captureStill && !released) {
             captureFrame()

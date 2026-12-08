@@ -136,6 +136,8 @@ fun PanelHost(vm: EditorViewModel) {
                 Panel.BatchEdit -> BatchEditPanel(vm)
                 Panel.Beats -> BeatsPanel(vm)
                 Panel.Stabilize -> StabilizePanel(vm)
+                is Panel.Vector3D -> Vector3DPanel(vm, p.tab)
+                Panel.SceneInspector -> SceneInspectorPanel(vm)
             }
         }
     }

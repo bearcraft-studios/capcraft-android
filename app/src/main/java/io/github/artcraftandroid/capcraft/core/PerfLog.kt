@@ -198,6 +198,7 @@ internal object PerfLog {
         } else {
             sb.appendLine("OpenGL: (not initialized yet — open a project preview first)")
         }
+        sb.appendLine(AutoAdaptiveGovernor.diagnosticSummary())
         sb.appendLine("--- Events (${lineCount()}) ---")
         synchronized(lock) {
             if (lines.isEmpty()) {

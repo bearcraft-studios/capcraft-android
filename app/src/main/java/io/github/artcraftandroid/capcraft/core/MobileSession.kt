@@ -387,6 +387,73 @@ class MobileSession private constructor(
         cid
     }
 
+    fun addSvg(source: String, name: String, atUs: Long, durationUs: Long = 4_000_000L): TimelineView = mutate("Add SVG") { d ->
+        val start = seconds(atUs).coerceAtLeast(0.0)
+        val dur = seconds(durationUs).coerceAtLeast(0.1)
+        val tid = ensureTrackFor(d, RowKind.OVERLAY, false, start, dur)
+        val cid = nextId(d, "clip")
+        val cfg = JSONObject().put("source", source).put("anim", "none").put("tint", "").put("speed", 1.0)
+        val clip = newClipJson(cid, tid, "svg", "", name.ifBlank { "SVG Vector" }, start, dur)
+            .put("scale", 0.55)
+            .put("svg", cfg)
+        d.getJSONObject("timeline").getJSONArray("clips").put(clip)
+        cid
+    }
+
+    fun addLottie(source: String, name: String, atUs: Long, durationUs: Long = 4_000_000L): TimelineView = mutate("Add Lottie") { d ->
+        val start = seconds(atUs).coerceAtLeast(0.0)
+        val dur = seconds(durationUs).coerceAtLeast(0.1)
+        val tid = ensureTrackFor(d, RowKind.OVERLAY, false, start, dur)
+        val cid = nextId(d, "clip")
+        val cfg = JSONObject().put("source", source).put("speed", 1.0).put("loop", true).put("reverse", false).put("tint", "")
+        val clip = newClipJson(cid, tid, "lottie", "", name.ifBlank { "Lottie" }, start, dur)
+            .put("scale", 0.52)
+            .put("lottie", cfg)
+        d.getJSONObject("timeline").getJSONArray("clips").put(clip)
+        cid
+    }
+
+    fun addModel3D(source: String, name: String, atUs: Long, durationUs: Long = 5_000_000L): TimelineView = mutate("Add 3D Model") { d ->
+        val start = seconds(atUs).coerceAtLeast(0.0)
+        val dur = seconds(durationUs).coerceAtLeast(0.1)
+        val tid = ensureTrackFor(d, RowKind.OVERLAY, false, start, dur)
+        val cid = nextId(d, "clip")
+        val cfg = JSONObject()
+            .put("source", source)
+            .put("yaw", 25.0)
+            .put("pitch", -14.0)
+            .put("roll", 0.0)
+            .put("spinSpeed", 35.0)
+            .put("zoom", 1.0)
+            .put("animSpeed", 1.0)
+            .put("light", 1.0)
+        val clip = newClipJson(cid, tid, "model3d", "", name.ifBlank { "3D Object" }, start, dur)
+            .put("scale", 0.65)
+            .put("model3d", cfg)
+        d.getJSONObject("timeline").getJSONArray("clips").put(clip)
+        cid
+    }
+
+    fun addThreeJs(template: String, name: String, hue: Float, atUs: Long, durationUs: Long = 5_000_000L): TimelineView = mutate("Add Three.js") { d ->
+        val start = seconds(atUs).coerceAtLeast(0.0)
+        val dur = seconds(durationUs).coerceAtLeast(0.1)
+        val tid = ensureTrackFor(d, RowKind.OVERLAY, false, start, dur)
+        val cid = nextId(d, "clip")
+        val cfg = JSONObject()
+            .put("template", template)
+            .put("speed", 1.0)
+            .put("density", 1.0)
+            .put("hue", hue.toDouble())
+            .put("glow", 0.8)
+            .put("zoom", 1.0)
+            .put("customCode", "")
+        val clip = newClipJson(cid, tid, "threejs", "", name.ifBlank { "Three.js Scene" }, start, dur)
+            .put("scale", 0.7)
+            .put("threejs", cfg)
+        d.getJSONObject("timeline").getJSONArray("clips").put(clip)
+        cid
+    }
+
     fun delete(clipIds: List<String>): TimelineView = mutate("Delete") { d ->
         val gone = clipIds.toSet()
         val tl = d.getJSONObject("timeline")

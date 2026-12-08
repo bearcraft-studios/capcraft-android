@@ -79,6 +79,21 @@ internal object MediaCaches {
         retrievers.remove(path)
     }
 
+    fun applyBudgets(budgets: GovernorBudgets) {
+        runCatching {
+            frames.resize(budgets.frameCacheBytes.coerceAtLeast(8 * 1024 * 1024))
+            images.resize(budgets.imageCacheBytes.coerceAtLeast(8 * 1024 * 1024))
+            retrievers.resize(budgets.retrieverCacheCount.coerceIn(2, 12))
+        }
+    }
+
+    fun trimToHalf() {
+        runCatching {
+            frames.trimToSize((frames.size() / 2).coerceAtLeast(0))
+            images.trimToSize((images.size() / 2).coerceAtLeast(0))
+        }
+    }
+
     fun trimAll() {
         frames.evictAll()
         images.evictAll()
@@ -386,24 +401,50 @@ internal object MediaProbe {
             extractor.selectTrack(trackIdx)
             val mime = format.getString(MediaFormat.KEY_MIME)!!
             val srcRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
+            var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1) else 1
+            var pcmEncoding = android.media.AudioFormat.ENCODING_PCM_16BIT
+            if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                pcmEncoding = format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            }
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(format, null, null, 0)
             codec.start()
 
             val maxOutSamples = targetRate * maxSeconds
-            val out = FloatArray(min(maxOutSamples, (targetRate * 120).coerceAtLeast(44100)))
-            var bufList = ArrayList<Float>(1 shl 15)
+            var buf = FloatArray(min(maxOutSamples, max(targetRate * 8, 16384)))
+            var bufSize = 0
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            var ratio = srcRate.toDouble() / targetRate.toDouble()
-            var accum = 0.0
             var actualSrcRate = srcRate
-            val maxSrcSamples = actualSrcRate * maxSeconds
-            var srcCount = 0
+            var ratio = actualSrcRate.toDouble() / targetRate.toDouble()
+            val maxSrcSamples = actualSrcRate.toLong() * maxSeconds
+            var srcCount = 0L
+            var prevSample = 0f
+            var hasPrev = false
+            var nextTargetSrcPos = 0.0
 
-            while (!outputDone && bufList.size < maxOutSamples) {
+            fun pushMonoSample(sample: Float) {
+                if (!hasPrev) {
+                    prevSample = sample
+                    hasPrev = true
+                }
+                while (nextTargetSrcPos <= srcCount.toDouble() && bufSize < maxOutSamples) {
+                    val frac = (nextTargetSrcPos - (srcCount - 1L).toDouble()).coerceIn(0.0, 1.0).toFloat()
+                    val interp = if (srcCount == 0L) sample else prevSample + (sample - prevSample) * frac
+                    if (bufSize == buf.size) {
+                        val nextCap = min(maxOutSamples, buf.size * 2)
+                        if (nextCap <= buf.size) break
+                        buf = buf.copyOf(nextCap)
+                    }
+                    buf[bufSize++] = interp
+                    nextTargetSrcPos += ratio
+                }
+                prevSample = sample
+                srcCount++
+            }
+
+            while (!outputDone && bufSize < maxOutSamples) {
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
@@ -423,23 +464,29 @@ internal object MediaProbe {
                     val nf = codec.outputFormat
                     if (nf.containsKey(MediaFormat.KEY_SAMPLE_RATE)) actualSrcRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                     if (nf.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                    if (nf.containsKey(MediaFormat.KEY_PCM_ENCODING)) pcmEncoding = nf.getInteger(MediaFormat.KEY_PCM_ENCODING)
                     ratio = actualSrcRate.toDouble() / targetRate.toDouble()
                 } else if (outIdx >= 0) {
                     val ob = codec.getOutputBuffer(outIdx)
                     if (ob != null && info.size > 0) {
                         ob.position(info.offset)
                         ob.limit(info.offset + info.size)
-                        val sb = ob.slice().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        val frames = sb.remaining() / channels.coerceAtLeast(1)
-                        for (f in 0 until frames) {
-                            var sum = 0f
-                            for (c in 0 until channels) sum += sb.get() / 32768f
-                            val sample = sum / channels
-                            srcCount++
-                            accum += 1.0
-                            while (accum >= ratio && bufList.size < maxOutSamples) {
-                                bufList.add(sample)
-                                accum -= ratio
+                        val slice = ob.slice().order(ByteOrder.LITTLE_ENDIAN)
+                        if (pcmEncoding == android.media.AudioFormat.ENCODING_PCM_FLOAT) {
+                            val fb = slice.asFloatBuffer()
+                            val frames = fb.remaining() / channels
+                            for (f in 0 until frames) {
+                                var sum = 0f
+                                for (c in 0 until channels) sum += fb.get()
+                                pushMonoSample(sum / channels)
+                            }
+                        } else {
+                            val sb = slice.asShortBuffer()
+                            val frames = sb.remaining() / channels
+                            for (f in 0 until frames) {
+                                var sum = 0f
+                                for (c in 0 until channels) sum += sb.get() / 32768f
+                                pushMonoSample(sum / channels)
                             }
                         }
                     }
@@ -449,8 +496,7 @@ internal object MediaProbe {
                     }
                 }
             }
-            val arr = FloatArray(bufList.size) { bufList[it] }
-            arr to targetRate
+            (if (bufSize == buf.size) buf else buf.copyOf(bufSize)) to targetRate
         } catch (_: Throwable) {
             FloatArray(0) to targetRate
         } finally {

@@ -103,6 +103,8 @@ class Pickers(
     val captions: (onPicked: (Uri) -> Unit) -> Unit,
     /** Where a SubRip file of the captions goes, through the system's save dialog, starting from a name. */
     val saveCaptions: (name: String, onPicked: (Uri) -> Unit) -> Unit,
+    /** Vector / Lottie / 3D model document picker. */
+    val asset: (mimeTypes: Array<String>, onPicked: (Uri) -> Unit) -> Unit,
 )
 
 @Composable
@@ -116,6 +118,9 @@ fun rememberPickers(): Pickers {
     val saveCaptions = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-subrip")) { uri ->
         uri?.let { PickerCallbacks.saveCaptions?.invoke(it) }
     }
+    val asset = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { PickerCallbacks.asset?.invoke(it) }
+    }
     return Pickers(
         // pictures and videos come through the app's own picker
         visual = { cb -> MediaPick.open(MediaKinds.BOTH, multiple = true) { cb(it) } },
@@ -128,6 +133,7 @@ fun rememberPickers(): Pickers {
             captions.launch(arrayOf("application/x-subrip", "text/vtt", "text/plain", "application/octet-stream"))
         },
         saveCaptions = { name, cb -> PickerCallbacks.saveCaptions = cb; saveCaptions.launch(name) },
+        asset = { mimes, cb -> PickerCallbacks.asset = cb; asset.launch(mimes) },
     )
 }
 
@@ -136,6 +142,7 @@ private object PickerCallbacks {
     var audio: ((Uri) -> Unit)? = null
     var captions: ((Uri) -> Unit)? = null
     var saveCaptions: ((Uri) -> Unit)? = null
+    var asset: ((Uri) -> Unit)? = null
 }
 
 @Composable
@@ -260,6 +267,7 @@ private fun rootTools(vm: EditorViewModel): List<Tool> = listOfNotNull(
     Tool("text", "Text", LucideIcons.Type) { vm.dock = vm.dock + DockLevel.Group("text") },
     Tool("effects", "Effects", LucideIcons.Star) { vm.dock = vm.dock + DockLevel.Group("effects") },
     Tool("overlay", "Overlay", LucideIcons.Image) { vm.dock = vm.dock + DockLevel.Group("overlay") },
+    Tool("vector3d", "Vector & 3D", LucideIcons.Shapes) { vm.panel = Panel.Vector3D(0) },
     // the auto captions sheet opens straight over the group, as the reference does
     Tool("captions", "Captions", LucideIcons.Captions) {
         vm.dock = vm.dock + DockLevel.Group("captions")
@@ -302,6 +310,8 @@ private fun groupTools(vm: EditorViewModel, id: String, pickers: Pickers): List<
     )
     "overlay" -> listOf(
         Tool("addoverlay", "Add overlay", LucideIcons.SquarePlus) { pickers.single { vm.addFile(it, asAudio = false) } },
+        Tool("addvector", "SVG / Lottie", LucideIcons.Shapes) { vm.panel = Panel.Vector3D(0) },
+        Tool("add3d", "3D / Three.js", LucideIcons.Sparkles) { vm.panel = Panel.Vector3D(2) },
     )
     "filters" -> listOf(
         Tool("filterlayer", "Filters", LucideIcons.Blend) { vm.panel = Panel.Packages("filter", Panel.Target.Layer) },
@@ -550,6 +560,34 @@ private fun clipTools(vm: EditorViewModel, clip: ClipView, row: RowKind, pickers
                 vm.select(null)
                 vm.chosen = setOf(clip.id)
             },
+        )
+        "svg", "lottie", "model3d", "threejs" -> listOfNotNull(
+            Tool("addvector3d", "Vector & 3D", LucideIcons.Shapes) {
+                val tab = when (clip.kind) {
+                    "lottie" -> 1
+                    "model3d" -> 2
+                    "threejs" -> 3
+                    else -> 0
+                }
+                vm.select(null)
+                vm.panel = Panel.Vector3D(tab)
+            },
+            divider("d-vec3d"),
+            split,
+            Tool("customize", "Customize", LucideIcons.SlidersHorizontal) { vm.panel = Panel.SceneInspector },
+            Tool("blend", "Splice", LucideIcons.Layers2) { vm.panel = Panel.Blend },
+            Tool("opacity", "Opacity", LucideIcons.Droplet) { vm.panel = Panel.Opacity },
+            Tool("animation", "Animations", LucideIcons.SquarePlay) { vm.panel = Panel.Animation },
+            delete,
+            duplicate,
+            divider("d-vec3d-fx"),
+            Tool("basic", "Basic", LucideIcons.Settings2) { vm.panel = Panel.Basic },
+            Tool("adjust", "Adjust", LucideIcons.Palette) { vm.panel = Panel.Adjust },
+            Tool("mask", "Mask", LucideIcons.CircleDashed) { vm.panel = Panel.Mask },
+            Tool("mirror", "Mirror", LucideIcons.FlipVertical2) { vm.mirror(clip) },
+            layer,
+            Tool("tracking", "Tracking", LucideIcons.Crosshair) { vm.panel = Panel.Tracking },
+            graphs.takeIf { it.enabled },
         )
         // a look on its row: its strength or its settings, then the clip tools
         else -> if (row == RowKind.FILTER) listOf(

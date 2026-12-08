@@ -99,6 +99,10 @@ sealed interface Panel {
     data object BatchEdit : Panel
     data object Beats : Panel
     data object Stabilize : Panel
+    /** Vector (SVG/Lottie) & 3D (Filament/Three.js) asset browser: 0 SVG, 1 Lottie, 2 3D Model, 3 Three.js. */
+    data class Vector3D(val tab: Int = 0) : Panel
+    /** Live inspector for SVG, Lottie, 3D Model, and Three.js clips. */
+    data object SceneInspector : Panel
 
     /** What a package picker applies to. */
     enum class Target { Clip, Layer }
@@ -432,6 +436,62 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
         edit(select = { it.createdId.ifEmpty { null } }) { addShape(playhead, 3_000_000, style.toString(), name) }
     }
 
+    fun addSvgPreset(source: String, name: String) {
+        edit(select = { it.createdId.ifEmpty { null } }) { addSvg(source, name, playhead) }
+    }
+
+    fun addLottiePreset(source: String, name: String) {
+        edit(select = { it.createdId.ifEmpty { null } }) { addLottie(source, name, playhead) }
+    }
+
+    fun addModel3DPreset(source: String, name: String) {
+        edit(select = { it.createdId.ifEmpty { null } }) { addModel3D(source, name, playhead) }
+    }
+
+    fun addThreeJsPreset(template: String, name: String, hue: Float) {
+        edit(select = { it.createdId.ifEmpty { null } }) { addThreeJs(template, name, hue, playhead) }
+    }
+
+    fun importVectorOr3D(uri: Uri, expectedKind: String) {
+        val s = session ?: return
+        viewModelScope.launch {
+            busy = "Importing"
+            val result = withContext(Threads.commands) {
+                runCatching {
+                    val app = getApplication<Application>()
+                    val file = Media.importUri(app, path, uri)
+                    val title = file.nameWithoutExtension.ifBlank { expectedKind.uppercase() }
+                    when (expectedKind) {
+                        "svg" -> {
+                            require(file.extension.equals("svg", ignoreCase = true) || file.readText().contains("<svg", ignoreCase = true)) {
+                                "Choose a valid .svg file"
+                            }
+                            s.addSvg(file.absolutePath, title, playhead)
+                        }
+                        "lottie" -> {
+                            val ext = file.extension.lowercase()
+                            require(ext == "json" || ext == "lottie") { "Choose a .json or .lottie file" }
+                            s.addLottie(file.absolutePath, title, playhead)
+                        }
+                        "model3d" -> {
+                            val ext = file.extension.lowercase()
+                            require(ext == "glb" || ext == "gltf") { "Choose a .glb or .gltf 3D model" }
+                            s.addModel3D(file.absolutePath, title, playhead)
+                        }
+                        else -> error("Unsupported asset kind")
+                    }
+                }
+            }
+            busy = null
+            result.onSuccess { v ->
+                timeline = v
+                selected = v.createdId.ifEmpty { null }
+                panel = null
+                scheduleSave()
+            }.onFailure { fail(it) }
+        }
+    }
+
     /** Copies picked files into the project and puts them on the main track. */
     fun addToMain(uris: List<Uri>, atEnd: Boolean = false, after: () -> Unit = {}) {
         val s = session ?: return
@@ -540,6 +600,7 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     fun start() {
         val end = timeline?.durationUs ?: 0L
         if (end <= 0) return
+        io.github.artcraftandroid.capcraft.core.ProxyManager.notifyUserActivity()
         val from = if (playhead >= end - 30_000) 0L else playhead
         viewModelScope.launch {
             withContext(Threads.commands) { runCatching { play(from) } }
@@ -577,6 +638,7 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     /** Moves the playhead (scrubbing): playback stops, the player follows. */
     fun scrub(to: Long) {
         scrubbedAt = android.os.SystemClock.uptimeMillis()
+        io.github.artcraftandroid.capcraft.core.ProxyManager.notifyUserActivity()
         if (playing) stop()
         val end = timeline?.durationUs ?: 0L
         playhead = to.coerceIn(0L, end.coerceAtLeast(0L))

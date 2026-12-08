@@ -37,7 +37,7 @@ internal object TimelineEngine {
         val name = clip.optString("name")
         return when (k) {
             "image" -> if (name.startsWith(STICKER_PREFIX)) RowKind.TEXT else RowKind.OVERLAY
-            "video" -> RowKind.OVERLAY
+            "video", "svg", "lottie", "model3d", "threejs" -> RowKind.OVERLAY
             "audio", "soundlayer" -> RowKind.AUDIO
             "text", "shape" -> RowKind.TEXT
             "layer" -> {
@@ -191,6 +191,9 @@ internal object TimelineEngine {
             "offsetx" -> clip.optDouble("offsetX", 0.0)
             "offsety" -> clip.optDouble("offsetY", 0.0)
             "rotation" -> clip.optDouble("rotation", 0.0)
+            "rotatex" -> clip.optDouble("rotateX", 0.0)
+            "rotatey" -> clip.optDouble("rotateY", 0.0)
+            "zoffset", "depth" -> clip.optDouble("zOffset", 0.0)
             "opacity" -> clip.optDouble("opacity", 1.0)
             "volume" -> clip.optDouble("volume", 1.0)
             else -> 0.0
@@ -216,12 +219,7 @@ internal object TimelineEngine {
             if (t <= t1) {
                 val span = (t1 - t0).coerceAtLeast(1e-6)
                 val rawF = ((t - t0) / span).coerceIn(0.0, 1.0)
-                val ease = next.optJSONArray("ease")
-                val f = if (ease != null && ease.length() >= 4) {
-                    cubicBezierY(rawF, ease.optDouble(0, 0.0), ease.optDouble(1, 0.0), ease.optDouble(2, 1.0), ease.optDouble(3, 1.0))
-                } else {
-                    rawF
-                }
+                val f = evaluateEase(next.opt("ease"), rawF)
                 val v0 = prev.optDouble("value", defaultVal)
                 val v1 = next.optDouble("value", defaultVal)
                 return v0 + (v1 - v0) * f
@@ -230,15 +228,96 @@ internal object TimelineEngine {
         return defaultVal
     }
 
-    private fun cubicBezierY(x: Double, x1: Double, y1: Double, x2: Double, y2: Double): Double {
+    internal fun evaluateEase(easeObj: Any?, rawF: Double): Double {
+        val x = rawF.coerceIn(0.0, 1.0)
+        if (easeObj is JSONArray && easeObj.length() >= 4) {
+            return cubicBezierY(
+                x,
+                easeObj.optDouble(0, 0.0).coerceIn(0.0, 1.0),
+                easeObj.optDouble(1, 0.0),
+                easeObj.optDouble(2, 1.0).coerceIn(0.0, 1.0),
+                easeObj.optDouble(3, 1.0),
+            )
+        }
+        if (easeObj is String) {
+            return when (easeObj.lowercase(Locale.US)) {
+                "in" -> cubicBezierY(x, 0.42, 0.0, 1.0, 1.0)
+                "out" -> cubicBezierY(x, 0.0, 0.0, 0.58, 1.0)
+                "inout" -> cubicBezierY(x, 0.42, 0.0, 0.58, 1.0)
+                "rush" -> cubicBezierY(x, 0.8, 0.0, 0.2, 1.0)
+                "glide" -> cubicBezierY(x, 0.1, 0.6, 0.3, 1.0)
+                "overshoot" -> cubicBezierY(x, 0.34, 1.56, 0.64, 1.0)
+                "windup", "wind-up" -> cubicBezierY(x, 0.36, -0.4, 0.64, 1.0)
+                "elastic" -> cubicBezierY(x, 0.5, -0.6, 0.5, 1.6)
+                "spring" -> springEase(x)
+                "bounce" -> bounceEase(x)
+                else -> x
+            }
+        }
+        return x
+    }
+
+    /** Critically/under-damped spring curve matching tactile UI/motion physics. */
+    internal fun springEase(tIn: Double, damping: Double = 0.55, omega: Double = 14.0): Double {
+        val t = tIn.coerceIn(0.0, 1.0)
+        if (t <= 0.0) return 0.0
+        if (t >= 1.0) return 1.0
+        val decay = kotlin.math.exp(-damping * omega * t)
+        val raw = 1.0 - decay * (kotlin.math.cos(omega * t) + (damping / kotlin.math.sqrt((1.0 - damping * damping).coerceAtLeast(0.05))) * kotlin.math.sin(omega * t))
+        // Normalize smoothly near end so t=1 hits exactly 1.0
+        val endVal = 1.0 - kotlin.math.exp(-damping * omega) * kotlin.math.cos(omega)
+        return if (abs(endVal) > 1e-4) raw / (endVal + (1.0 - endVal) * (1.0 - t * t)) else raw
+    }
+
+    internal fun bounceEase(tIn: Double): Double {
+        var t = tIn.coerceIn(0.0, 1.0)
+        val n1 = 7.5625
+        val d1 = 2.75
+        return when {
+            t < 1.0 / d1 -> n1 * t * t
+            t < 2.0 / d1 -> {
+                t -= 1.5 / d1
+                n1 * t * t + 0.75
+            }
+            t < 2.5 / d1 -> {
+                t -= 2.25 / d1
+                n1 * t * t + 0.9375
+            }
+            else -> {
+                t -= 2.625 / d1
+                n1 * t * t + 0.984375
+            }
+        }
+    }
+
+    /** High-precision Cubic Bezier timing curve (Newton-Raphson + bisection bracket). */
+    internal fun cubicBezierY(x: Double, x1: Double, y1: Double, x2: Double, y2: Double): Double {
+        if (x <= 0.0) return 0.0
+        if (x >= 1.0) return 1.0
+        if (x1 == y1 && x2 == y2) return x
         var lo = 0.0
         var hi = 1.0
         var t = x
-        repeat(10) {
-            t = 0.5 * (lo + hi)
+        for (iter in 0 until 6) {
             val u = 1.0 - t
             val bx = 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t
+            val err = bx - x
+            if (abs(err) < 1e-6) break
+            if (err < 0.0) lo = t else hi = t
+            val dxdt = 3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2)
+            if (abs(dxdt) > 1e-4) {
+                val cand = t - err / dxdt
+                t = if (cand in lo..hi) cand else 0.5 * (lo + hi)
+            } else {
+                t = 0.5 * (lo + hi)
+            }
+        }
+        repeat(8) {
+            val u = 1.0 - t
+            val bx = 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t
+            if (abs(bx - x) < 1e-6) return@repeat
             if (bx < x) lo = t else hi = t
+            t = 0.5 * (lo + hi)
         }
         val u = 1.0 - t
         return 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t
@@ -406,6 +485,9 @@ internal object TimelineEngine {
                 if (cmd.has("offsetX")) c.put("offsetX", cmd.getDouble("offsetX"))
                 if (cmd.has("offsetY")) c.put("offsetY", cmd.getDouble("offsetY"))
                 if (cmd.has("rotation")) c.put("rotation", cmd.getDouble("rotation"))
+                if (cmd.has("rotateX")) c.put("rotateX", cmd.getDouble("rotateX"))
+                if (cmd.has("rotateY")) c.put("rotateY", cmd.getDouble("rotateY"))
+                if (cmd.has("zOffset")) c.put("zOffset", cmd.getDouble("zOffset"))
                 if (cmd.has("stretchX")) c.put("stretchX", cmd.getDouble("stretchX"))
                 if (cmd.has("stretchY")) c.put("stretchY", cmd.getDouble("stretchY"))
                 if (cmd.has("opacity")) c.put("opacity", cmd.getDouble("opacity"))
@@ -448,21 +530,22 @@ internal object TimelineEngine {
                 val prop = cmd.optString("property")
                 val at = cmd.optDouble("at", 0.0).coerceIn(0.0, 1.0)
                 val valNum = cmd.optDouble("value", 0.0)
-                val ease = cmd.optJSONArray("ease")
+                val easeArr = cmd.optJSONArray("ease")
+                val easeStr = if (easeArr == null && cmd.has("ease")) cmd.optString("ease", "").takeIf { it.isNotEmpty() } else null
                 val keys = c.optJSONArray("keys") ?: JSONArray().also { c.put("keys", it) }
                 var replaced = false
                 for (i in 0 until keys.length()) {
                     val k = keys.getJSONObject(i)
                     if (k.optString("property").equals(prop, ignoreCase = true) && abs(k.optDouble("at") - at) < 0.002) {
                         k.put("at", at).put("value", valNum)
-                        if (ease != null) k.put("ease", ease)
+                        if (easeArr != null) k.put("ease", easeArr) else if (easeStr != null) k.put("ease", easeStr)
                         replaced = true
                         break
                     }
                 }
                 if (!replaced) {
                     val entry = JSONObject().put("property", prop).put("at", at).put("value", valNum)
-                    if (ease != null) entry.put("ease", ease)
+                    if (easeArr != null) entry.put("ease", easeArr) else if (easeStr != null) entry.put("ease", easeStr)
                     keys.put(entry)
                 }
             }
@@ -538,6 +621,10 @@ internal object TimelineEngine {
                 patch?.has("crop") == true -> "Crop"
                 patch?.has("flipH") == true -> "Mirror"
                 patch?.has("cutout") == true -> "Cutout"
+                patch?.has("svg") == true -> "Vector"
+                patch?.has("lottie") == true -> "Lottie"
+                patch?.has("model3d") == true -> "3D Model"
+                patch?.has("threejs") == true -> "Three.js"
                 else -> "Adjust"
             }
         }

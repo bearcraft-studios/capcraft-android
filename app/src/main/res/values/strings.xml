@@ -2,4 +2,13 @@
 <resources>
     <string name="app_name">CapCraft</string>
     <string name="share_label">Edit in CapCraft</string>
+    <string name="vector_3d_title">Vector &amp; 3D</string>
+    <string name="tab_svg">SVG</string>
+    <string name="tab_lottie">Lottie</string>
+    <string name="tab_3d_model">3D Model</string>
+    <string name="tab_threejs">Three.js</string>
+    <string name="import_svg">Import .SVG</string>
+    <string name="import_lottie">Import .JSON / .Lottie</string>
+    <string name="import_glb">Import .GLB / .GLTF</string>
+    <string name="scene_inspector_title">Customize</string>
 </resources>

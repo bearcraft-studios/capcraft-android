@@ -34,8 +34,8 @@ import kotlin.math.abs
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** A key's approach curve: a CSS timing function's control points, x1, y1, x2, y2. */
-private class Graph(val name: String, val points: DoubleArray)
+/** A key's approach curve: a CSS timing function's control points or named physics curve. */
+private class Graph(val name: String, val points: DoubleArray, val easeName: String? = null)
 
 private val GRAPHS = listOf(
     Graph("Linear", doubleArrayOf(0.0, 0.0, 1.0, 1.0)),
@@ -47,6 +47,8 @@ private val GRAPHS = listOf(
     Graph("Overshoot", doubleArrayOf(0.34, 1.56, 0.64, 1.0)),
     Graph("Wind-up", doubleArrayOf(0.36, -0.4, 0.64, 1.0)),
     Graph("Elastic", doubleArrayOf(0.5, -0.6, 0.5, 1.6)),
+    Graph("Spring", doubleArrayOf(0.25, 1.25, 0.5, 1.0), easeName = "spring"),
+    Graph("Bounce", doubleArrayOf(0.2, 0.0, 0.4, 1.0), easeName = "bounce"),
 )
 
 /** Two keys this close (as fractions of the clip) are one moment. */
@@ -65,9 +67,11 @@ fun GraphsPanel(vm: EditorViewModel) {
         .fold(mutableListOf<Double>()) { acc, t -> if (acc.isEmpty() || t - acc.last() > NEAR) acc.add(t); acc }
     // the key the stretch ends on: the first after the playhead, or the one under it
     val target = times.drop(1).firstOrNull { it > at + NEAR } ?: times.drop(1).lastOrNull { abs(it - at) <= NEAR }
-    val current: DoubleArray? = target?.let { t ->
-        (0 until keys.length()).map { keys.getJSONObject(it) }.firstOrNull { abs(it.optDouble("at") - t) <= NEAR }?.let(::easeOf)
+    val targetKey = target?.let { t ->
+        (0 until keys.length()).map { keys.getJSONObject(it) }.firstOrNull { abs(it.optDouble("at") - t) <= NEAR }
     }
+    val currentName = targetKey?.optString("ease")?.takeIf { targetKey.optJSONArray("ease") == null && it.isNotEmpty() }
+    val current: DoubleArray? = targetKey?.let(::easeOf)
 
     fun apply(g: Graph) {
         val t = target ?: return
@@ -75,17 +79,25 @@ fun GraphsPanel(vm: EditorViewModel) {
         for (i in 0 until keys.length()) {
             val k = keys.getJSONObject(i)
             if (abs(k.optDouble("at") - t) > NEAR) continue
-            batch.put(
-                JSONObject().put("op", "setClipKey").put("clipId", clip.id).put("property", k.optString("property"))
-                    .put("at", k.optDouble("at")).put("value", k.optDouble("value"))
-                    .put("ease", JSONArray().apply { g.points.forEach { put(it) } }),
-            )
+            val entry = JSONObject().put("op", "setClipKey").put("clipId", clip.id).put("property", k.optString("property"))
+                .put("at", k.optDouble("at")).put("value", k.optDouble("value"))
+            if (g.easeName != null) {
+                entry.put("ease", g.easeName)
+            } else {
+                entry.put("ease", JSONArray().apply { g.points.forEach { put(it) } })
+            }
+            batch.put(entry)
         }
         if (batch.length() > 0) vm.edit { applyBatch(batch.toString()) }
     }
 
     // a curve of one's own: its handles dragged on a square below the shelf
-    var custom by remember(clip.id, target) { mutableStateOf(current != null && GRAPHS.none { g -> g.points.indices.all { abs(g.points[it] - current[it]) < 0.005 } }) }
+    var custom by remember(clip.id, target) {
+        mutableStateOf(
+            current != null && currentName == null &&
+                GRAPHS.none { g -> g.easeName == null && g.points.indices.all { abs(g.points[it] - current[it]) < 0.005 } },
+        )
+    }
     PanelFrame("Graphs", vm, height = if (custom) 340.dp else 230.dp) {
         if (target == null) {
             Spacer(Modifier.height(36.dp))
@@ -98,13 +110,17 @@ fun GraphsPanel(vm: EditorViewModel) {
         }
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 8.dp)) {
-            ChoiceTile("Custom", custom, onClick = { custom = true }, size = 56.dp) { GraphGlyph(current ?: GRAPHS[0].points) }
+            ChoiceTile("Custom", custom, onClick = { custom = true }, size = 56.dp) { GraphGlyph(current ?: GRAPHS[0].points, currentName) }
             GRAPHS.forEach { g ->
-                val on = !custom && current != null && g.points.indices.all { abs(g.points[it] - current[it]) < 0.005 }
+                val on = !custom && if (g.easeName != null) {
+                    g.easeName.equals(currentName, ignoreCase = true)
+                } else {
+                    currentName == null && current != null && g.points.indices.all { abs(g.points[it] - current[it]) < 0.005 }
+                }
                 ChoiceTile(g.name, on, onClick = {
                     custom = false
                     apply(g)
-                }, size = 56.dp) { GraphGlyph(g.points) }
+                }, size = 56.dp) { GraphGlyph(g.points, g.easeName) }
             }
         }
         if (custom) {
@@ -170,28 +186,42 @@ private fun CurveEditor(start: DoubleArray, onSet: (DoubleArray) -> Unit) {
     }
 }
 
-/** A key's curve as stored: four numbers, or one of the older names. */
+/** A key's curve as stored: four numbers, or one of the older/physics names. */
 private fun easeOf(key: JSONObject): DoubleArray {
     key.optJSONArray("ease")?.let { a -> if (a.length() == 4) return DoubleArray(4) { a.optDouble(it) } }
-    return when (key.optString("ease")) {
+    return when (key.optString("ease").lowercase()) {
         "in" -> GRAPHS[1].points
         "out" -> GRAPHS[2].points
-        "inOut" -> GRAPHS[3].points
+        "inout" -> GRAPHS[3].points
+        "spring" -> GRAPHS.first { it.easeName == "spring" }.points
+        "bounce" -> GRAPHS.first { it.easeName == "bounce" }.points
         else -> GRAPHS[0].points
     }
 }
 
 /** The curve drawn in a tile: time across, progress up. */
 @Composable
-private fun GraphGlyph(p: DoubleArray) {
+private fun GraphGlyph(p: DoubleArray, easeName: String? = null) {
     Canvas(Modifier.size(32.dp)) {
         val w = size.width
         val h = size.height
         // leave room for curves that overshoot either end
         fun y(v: Double) = (h * 0.8f - v.toFloat() * h * 0.6f)
-        val path = Path().apply {
-            moveTo(0f, y(0.0))
-            cubicTo(p[0].toFloat() * w, y(p[1]), p[2].toFloat() * w, y(p[3]), w, y(1.0))
+        val path = if (easeName != null) {
+            Path().apply {
+                moveTo(0f, y(0.0))
+                val steps = 20
+                for (i in 1..steps) {
+                    val x = i.toDouble() / steps
+                    val v = io.github.artcraftandroid.capcraft.core.TimelineEngine.evaluateEase(easeName, x)
+                    lineTo(x.toFloat() * w, y(v))
+                }
+            }
+        } else {
+            Path().apply {
+                moveTo(0f, y(0.0))
+                cubicTo(p[0].toFloat() * w, y(p[1]), p[2].toFloat() * w, y(p[3]), w, y(1.0))
+            }
         }
         drawLine(Color(0x44FFFFFF), Offset(0f, y(0.0)), Offset(w, y(0.0)), 1.dp.toPx())
         drawLine(Color(0x44FFFFFF), Offset(0f, y(1.0)), Offset(w, y(1.0)), 1.dp.toPx())

@@ -228,14 +228,20 @@ fun init(filesDir: String, cacheDir: String) {
     EngineEnv.exportsDir = File(cDir, "exports").apply { mkdirs() }
     EngineEnv.modelsDir = File(fDir, "models").apply { mkdirs() }
     EngineEnv.initialized = true
+    EngineEnv.appContext?.let { AutoAdaptiveGovernor.init(it) }
     EngineCatalogue.reloadLooks()
     ProjectLibrary.purgeExpiredTrash()
 }
 
 fun engineVersion(): String = "CapCraft Pure-Kotlin 1.0"
 
-fun trimMemory() {
-    MediaCaches.trimAll()
+fun trimMemory(level: Int = android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+    AutoAdaptiveGovernor.onTrimMemory(level)
+    val evictAll = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+        level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+    VectorAnimationEngine.trimCaches(evictAll)
+    Filament3DEngine.trimCaches(evictAll)
+    ThreeJsBridgeEngine.trimCaches(evictAll)
 }
 
 fun exportPath(name: String): String {

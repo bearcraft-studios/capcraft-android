@@ -351,24 +351,16 @@ private fun GpuPreviewEffect(
                 rest?.cancel()
                 val end = vm.timeline?.durationUs ?: 0L
                 val at = if (end > 0 && playhead >= end) (end - 34_000).coerceAtLeast(0) else playhead
-                if (SystemClock.uptimeMillis() - vm.scrubbedAt < SCRUB_REST_MS) {
+                    if (SystemClock.uptimeMillis() - vm.scrubbedAt < SCRUB_REST_MS) {
                     renderer.requestRender(currentDoc, at, Motion.SCRUBBING, captureStill = false)
                     rest = launch {
                         delay(SCRUB_REST_MS)
-                        renderer.requestRender(currentDoc, at, Motion.STILL, captureStill = needCapture)
-                        if (!needCapture) {
-                            delay(250L)
-                            renderer.requestRender(currentDoc, at, Motion.STILL, captureStill = true)
-                        }
+                        val cap = needCapture || vm.lastFrame == null
+                        renderer.requestRender(currentDoc, at, Motion.STILL, captureStill = cap)
                     }
                 } else {
-                    renderer.requestRender(currentDoc, at, Motion.STILL, captureStill = needCapture)
-                    if (!needCapture) {
-                        rest = launch {
-                            delay(250L)
-                            renderer.requestRender(currentDoc, at, Motion.STILL, captureStill = true)
-                        }
-                    }
+                    val cap = needCapture || vm.lastFrame == null
+                    renderer.requestRender(currentDoc, at, Motion.STILL, captureStill = cap)
                 }
             }
         }
