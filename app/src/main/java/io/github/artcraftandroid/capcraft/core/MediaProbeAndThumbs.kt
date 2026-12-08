@@ -38,6 +38,20 @@ internal object MediaCaches {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
     private val peaksCache = LruCache<String, FloatArray>(32)
+    private val retrievers = object : LruCache<String, android.media.MediaMetadataRetriever>(6) {
+        override fun entryRemoved(
+            evicted: Boolean,
+            key: String,
+            oldValue: android.media.MediaMetadataRetriever,
+            newValue: android.media.MediaMetadataRetriever?,
+        ) {
+            if (oldValue !== newValue) {
+                synchronized(oldValue) {
+                    runCatching { oldValue.release() }
+                }
+            }
+        }
+    }
 
     fun getFrame(key: String): Bitmap? = frames.get(key)?.takeIf { !it.isRecycled }
     fun putFrame(key: String, bmp: Bitmap) { frames.put(key, bmp) }
@@ -48,10 +62,28 @@ internal object MediaCaches {
     fun getPeaks(path: String): FloatArray? = peaksCache.get(path)
     fun putPeaks(path: String, peaks: FloatArray) { peaksCache.put(path, peaks) }
 
+    fun retrieverFor(path: String): android.media.MediaMetadataRetriever? {
+        retrievers.get(path)?.let { return it }
+        val mmr = android.media.MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(path)
+            retrievers.put(path, mmr)
+            mmr
+        } catch (_: Throwable) {
+            runCatching { mmr.release() }
+            null
+        }
+    }
+
+    fun invalidateRetriever(path: String) {
+        retrievers.remove(path)
+    }
+
     fun trimAll() {
         frames.evictAll()
         images.evictAll()
         peaksCache.evictAll()
+        retrievers.evictAll()
     }
 }
 
@@ -168,13 +200,13 @@ internal object MediaProbe {
         val bucketUs = (atUs.coerceAtLeast(0L) / 33_000L) * 33_000L
         val key = "$path#$bucketUs#$targetWidth"
         MediaCaches.getFrame(key)?.let { return it }
-        val mmr = MediaMetadataRetriever()
+        val mmr = MediaCaches.retrieverFor(path) ?: return null
         return try {
-            mmr.setDataSource(path)
-            val frame = mmr.getFrameAtTime(atUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: mmr.getFrameAtTime(atUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
-                ?: mmr.getFrameAtTime(0L)
-                ?: return null
+            val frame = synchronized(mmr) {
+                mmr.getFrameAtTime(atUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: mmr.getFrameAtTime(atUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
+                    ?: mmr.getFrameAtTime(0L)
+            } ?: return null
             val out = if (frame.width > targetWidth && targetWidth > 0) {
                 val h = (frame.height.toFloat() * targetWidth / frame.width).roundToInt().coerceAtLeast(2)
                 Bitmap.createScaledBitmap(frame, targetWidth, h, true).also {
@@ -186,9 +218,8 @@ internal object MediaProbe {
             MediaCaches.putFrame(key, out)
             out
         } catch (_: Throwable) {
+            MediaCaches.invalidateRetriever(path)
             null
-        } finally {
-            runCatching { mmr.release() }
         }
     }
 

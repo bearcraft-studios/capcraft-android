@@ -62,11 +62,13 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.artcraftandroid.capcraft.core.PerfLog
 import io.github.artcraftandroid.capcraft.core.ProjectSummary
 import io.github.artcraftandroid.capcraft.core.createProject
 import io.github.artcraftandroid.capcraft.core.deleteProject
@@ -875,16 +877,31 @@ private fun MeTab(onLicences: () -> Unit, onAbout: () -> Unit, onCleared: (Strin
     val version = remember { appVersion(context) }
     var cache by remember { mutableStateOf<Long?>(null) }
     var clearing by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { cache = withContext(Threads.commands) { cacheSize(context) } }
+    var logCount by remember { mutableIntStateOf(PerfLog.lineCount()) }
+    LaunchedEffect(Unit) {
+        cache = withContext(Threads.commands) { cacheSize(context) }
+        logCount = PerfLog.lineCount()
+    }
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Settings", style = ink(22f, FontWeight.Bold))
         }
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
             SettingRow("Clear cache", cache?.let(::size) ?: "") { clearing = true }
-            SettingRow("Licences", null, onLicences)
-            SettingRow("About CapCraft", null, onAbout)
-            SettingRow("Version", version, null)
+            SettingRow(
+                label = "Copy debug log",
+                value = "$logCount events",
+                modifier = Modifier.testTag("copy_debug_log_button"),
+            ) {
+                val report = PerfLog.dump(context)
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("CapCraft Debug Log", report))
+                logCount = PerfLog.lineCount()
+                onCleared("Debug log copied ($logCount events)")
+            }
+            SettingRow("Licences", null, onClick = onLicences)
+            SettingRow("About CapCraft", null, onClick = onAbout)
+            SettingRow("Version", version, onClick = null)
         }
     }
     if (clearing) {
@@ -908,8 +925,13 @@ private fun appVersion(context: android.content.Context): String =
 
 /** One settings row: the label, then a value or (when it opens something) a chevron. */
 @Composable
-private fun SettingRow(label: String, value: String?, onClick: (() -> Unit)?) {
-    Column(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)) {
+private fun SettingRow(
+    label: String,
+    value: String?,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)?,
+) {
+    Column(modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)) {
         Row(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, style = ink(16f), modifier = Modifier.weight(1f))
             if (!value.isNullOrEmpty()) Text(value, style = ink(15f, color = Home.Muted))

@@ -23,6 +23,10 @@ internal object PlaybackEngine {
         val durSec: Double,
         val srcStartSec: Double,
         val speed: Double,
+        val baseVolume: Double,
+        val fadeIn: Double,
+        val fadeOut: Double,
+        val hasKeys: Boolean,
         val pcm: FloatArray,
     )
 
@@ -82,6 +86,10 @@ internal object PlaybackEngine {
                         durSec = d,
                         srcStartSec = c.optDouble("sourceStart", 0.0),
                         speed = c.optDouble("speed", 1.0).coerceIn(0.1, 10.0),
+                        baseVolume = c.optDouble("volume", 1.0),
+                        fadeIn = c.optDouble("fadeIn", 0.0),
+                        fadeOut = c.optDouble("fadeOut", 0.0),
+                        hasKeys = (c.optJSONArray("keys")?.length() ?: 0) > 0,
                         pcm = pcm,
                     ),
                 )
@@ -96,7 +104,10 @@ internal object PlaybackEngine {
         basePosUs.set(clamped)
         startedNano.set(System.nanoTime())
         if (playingFlag.compareAndSet(false, true)) {
-            startAudioLoop()
+            val readyLatch = java.util.concurrent.CountDownLatch(1)
+            startAudioLoop(readyLatch)
+            runCatching { readyLatch.await(120L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            startedNano.set(System.nanoTime())
         }
     }
 
@@ -144,7 +155,7 @@ internal object PlaybackEngine {
         decodedCache.clear()
     }
 
-    private fun startAudioLoop() {
+    private fun startAudioLoop(readyLatch: java.util.concurrent.CountDownLatch? = null) {
         audioThread?.interrupt()
         audioThread = thread(start = true, name = "CapCraftAudioPlayback") {
             val chunkSamples = 1024
@@ -173,31 +184,46 @@ internal object PlaybackEngine {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
                 track.play()
+                readyLatch?.countDown()
 
                 val pcmShorts = ShortArray(chunkSamples)
+                val invRate = 1.0 / SAMPLE_RATE
+                val chunkVols = DoubleArray(16)
                 while (playingFlag.get() && !Thread.currentThread().isInterrupted) {
                     val nowUs = currentPositionUs()
                     if (!playingFlag.get()) break
                     val tStartSec = seconds(nowUs)
                     val muted = mutedFlag.get()
                     val snapshot = audibleClips
+                    val gains = if (snapshot.size <= chunkVols.size) chunkVols else DoubleArray(snapshot.size)
+                    if (!muted) {
+                        for (cIdx in snapshot.indices) {
+                            val ac = snapshot[cIdx]
+                            val midT = tStartSec + (chunkSamples * 0.5) * invRate
+                            val localMid = (midT - ac.startSec).coerceIn(0.0, ac.durSec)
+                            gains[cIdx] = if (ac.hasKeys) {
+                                TimelineEngine.valueAt(ac.json, "volume", (localMid / ac.durSec.coerceAtLeast(1e-6)).coerceIn(0.0, 1.0))
+                            } else {
+                                ac.baseVolume
+                            }
+                        }
+                    }
                     for (i in 0 until chunkSamples) {
                         if (muted || snapshot.isEmpty()) {
                             pcmShorts[i] = 0
                         } else {
-                            val t = tStartSec + i.toDouble() / SAMPLE_RATE
+                            val t = tStartSec + i * invRate
                             var mixed = 0.0
-                            for (ac in snapshot) {
+                            for (cIdx in snapshot.indices) {
+                                val ac = snapshot[cIdx]
                                 if (t < ac.startSec || t >= ac.startSec + ac.durSec) continue
                                 val local = t - ac.startSec
                                 val srcT = ac.srcStartSec + local * ac.speed
                                 val idx = (srcT * SAMPLE_RATE).toInt()
                                 if (idx < 0 || idx >= ac.pcm.size) continue
-                                var gain = TimelineEngine.valueAt(ac.json, "volume", (local / ac.durSec).coerceIn(0.0, 1.0))
-                                val fi = ac.json.optDouble("fadeIn", 0.0)
-                                val fo = ac.json.optDouble("fadeOut", 0.0)
-                                if (fi > 0.001 && local < fi) gain *= (local / fi).coerceIn(0.0, 1.0)
-                                if (fo > 0.001 && ac.durSec - local < fo) gain *= ((ac.durSec - local) / fo).coerceIn(0.0, 1.0)
+                                var gain = gains[cIdx]
+                                if (ac.fadeIn > 0.001 && local < ac.fadeIn) gain *= (local / ac.fadeIn).coerceIn(0.0, 1.0)
+                                if (ac.fadeOut > 0.001 && ac.durSec - local < ac.fadeOut) gain *= ((ac.durSec - local) / ac.fadeOut).coerceIn(0.0, 1.0)
                                 mixed += ac.pcm[idx] * gain
                             }
                             pcmShorts[i] = (mixed.coerceIn(-1.0, 1.0) * 32767.0).roundToInt().toShort()
@@ -209,6 +235,7 @@ internal object PlaybackEngine {
             } catch (t: Throwable) {
                 if (playingFlag.get()) listener?.onError(t.message ?: "Audio playback failed")
             } finally {
+                readyLatch?.countDown()
                 runCatching { track?.pause(); track?.flush(); track?.release() }
             }
         }

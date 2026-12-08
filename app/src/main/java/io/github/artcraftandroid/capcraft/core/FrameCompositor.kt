@@ -202,7 +202,7 @@ internal object FrameCompositor {
         }
     }
 
-    private fun interpolateCurveSpeed(curve: JSONArray, frac: Double): Double {
+    internal fun interpolateCurveSpeed(curve: JSONArray, frac: Double): Double {
         for (i in 1 until curve.length()) {
             val a = curve.getJSONObject(i - 1)
             val b = curve.getJSONObject(i)
@@ -353,7 +353,7 @@ internal object FrameCompositor {
         return p
     }
 
-    private fun buildColorMatrixForClip(clip: JSONObject): ColorMatrix? {
+    internal fun buildColorMatrixForClip(clip: JSONObject): ColorMatrix? {
         val total = ColorMatrix()
         var touched = false
         val adj = findEffectParams(clip, "concat.adjust")
@@ -509,7 +509,7 @@ internal object FrameCompositor {
         }
     }
 
-    private fun presetColorMatrix(idRaw: String, params: JSONObject?): ColorMatrix? {
+    internal fun presetColorMatrix(idRaw: String, params: JSONObject?): ColorMatrix? {
         val id = idRaw.lowercase()
         val strength = ((params?.optDouble("mix", params.optDouble("intensity", params.optDouble("amount", 100.0))) ?: 100.0) / 100.0)
             .toFloat().coerceIn(0f, 1.5f)
@@ -562,7 +562,7 @@ internal object FrameCompositor {
         }
     }
 
-    private fun drawShapeClip(canvas: Canvas, clip: JSONObject, atNorm: Double, canvasW: Int, canvasH: Int) {
+    internal fun drawShapeClip(canvas: Canvas, clip: JSONObject, atNorm: Double, canvasW: Int, canvasH: Int) {
         val shape = clip.optJSONObject("shape") ?: return
         val scale = TimelineEngine.valueAt(clip, "scale", atNorm).toFloat()
         val ox = TimelineEngine.valueAt(clip, "offsetX", atNorm).toFloat()
@@ -637,7 +637,7 @@ internal object FrameCompositor {
         canvas.restore()
     }
 
-    private fun drawTextClip(
+    internal fun drawTextClip(
         canvas: Canvas,
         clip: JSONObject,
         atNorm: Double,
@@ -848,7 +848,7 @@ internal object FrameCompositor {
         }
     }
 
-    private fun buildFontMap(doc: JSONObject): Map<String, Typeface> {
+    internal fun buildFontMap(doc: JSONObject): Map<String, Typeface> {
         val map = HashMap<String, Typeface>()
         EngineCatalogue.fonts().forEach { face ->
             if (face.path.isNotEmpty() && File(face.path).isFile) {
@@ -867,7 +867,7 @@ internal object FrameCompositor {
         return map
     }
 
-    private fun findEffectParams(clip: JSONObject, id: String): JSONObject? {
+    internal fun findEffectParams(clip: JSONObject, id: String): JSONObject? {
         val ve = clip.optJSONArray("videoEffects")
         if (ve != null) {
             for (i in 0 until ve.length()) {
@@ -908,7 +908,7 @@ internal object FrameCompositor {
         path.close()
     }
 
-    private fun parseColor(raw: String, fallback: Int): Int {
+    internal fun parseColor(raw: String, fallback: Int): Int {
         if (raw.isBlank()) return fallback
         return runCatching { Color.parseColor(raw.trim()) }.getOrDefault(fallback)
     }

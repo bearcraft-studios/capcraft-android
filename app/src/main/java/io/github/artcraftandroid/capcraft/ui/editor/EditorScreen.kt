@@ -1,11 +1,10 @@
 package io.github.artcraftandroid.capcraft.ui.editor
 
 import android.app.Application
-import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
+import android.view.TextureView
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -32,9 +31,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -43,9 +44,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -55,7 +53,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
+import io.github.artcraftandroid.capcraft.core.GpuPreviewRenderer
 import io.github.artcraftandroid.capcraft.core.Motion
 import io.github.artcraftandroid.capcraft.engine.Media
 import io.github.artcraftandroid.capcraft.engine.Threads
@@ -70,6 +70,7 @@ import io.github.artcraftandroid.capcraft.ui.common.Toast
 import io.github.artcraftandroid.capcraft.ui.editor.panels.PanelHost
 import io.github.artcraftandroid.capcraft.ui.export.ExportScreen
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
@@ -138,14 +139,12 @@ fun EditorScreen(path: String, incoming: List<Uri>, then: String? = null, close:
         }
     }
 
-    // The player's clock, once a frame, while playing.
+    // The player's clock for the timeline UI (~30Hz to keep Compose light on entry-level CPUs).
     LaunchedEffect(vm.playing) {
         if (!vm.playing) return@LaunchedEffect
-        withContext(AndroidUiDispatcher.Main) {
-            while (isActive && vm.playing) {
-                androidx.compose.runtime.withFrameNanos { }
-                vm.tick()
-            }
+        while (isActive && vm.playing) {
+            vm.tick()
+            delay(33L)
         }
     }
 
@@ -272,17 +271,32 @@ fun Preview(vm: EditorViewModel, modifier: Modifier) {
         val boxH = with(density) { maxHeight.toPx() }
         val aspect = t.width.toFloat() / t.height.toFloat().coerceAtLeast(1f)
         val (shownW, shownH) = if (boxW / boxH > aspect) (boxH * aspect) to boxH else boxW to (boxW / aspect)
-        // the frame the engine draws: the shown size, at most 1080 on its short side
-        val cap = min(1f, 1080f / min(shownW, shownH).coerceAtLeast(1f))
-        val frameW = ((shownW * cap).roundToInt() / 2 * 2).coerceAtLeast(2)
-        val frameH = ((shownH * cap).roundToInt() / 2 * 2).coerceAtLeast(2)
-        val image = rememberFrames(vm, frameW, frameH)
+        val session = vm.session
+        val revision = vm.timeline?.revision ?: 0uL
+        val docSnapshot by produceState<org.json.JSONObject?>(null, session, revision) {
+            value = if (session == null) null else withContext(Threads.commands) { session.snapshotDoc() }
+        }
+        val renderer = remember(vm) {
+            GpuPreviewRenderer { bmp -> vm.lastFrame = bmp }
+        }
+        DisposableEffect(renderer) {
+            onDispose { renderer.releaseAll() }
+        }
+        GpuPreviewEffect(vm, docSnapshot, renderer)
         Box(
             Modifier
                 .size(with(density) { shownW.toDp() }, with(density) { shownH.toDp() })
                 .background(Color.Black),
         ) {
-            image?.let { Image(it, contentDescription = null, contentScale = ContentScale.FillBounds, modifier = Modifier.fillMaxSize()) }
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        isOpaque = true
+                        surfaceTextureListener = renderer
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
             // while drawing, the finger draws on the frame instead of moving what is on it
             // the eyedropper's tap goes to the picture, not into a stroke
             if (vm.panel == Panel.Draw && vm.pickColor == null) {
@@ -308,132 +322,57 @@ fun Preview(vm: EditorViewModel, modifier: Modifier) {
 /** How long the playhead rests after a scrub before the monitor shows the exact frame, milliseconds. */
 private const val SCRUB_REST_MS = 150L
 
-/** Counts the frames a drag of the playhead gets and how long each took, logged when it rests, as playback logs its rate. */
-private class ScrubMeter {
-    private var frames = 0
-    private var busy = 0L
-    private var first = 0L
-    private var last = 0L
-    fun add(started: Long) {
-        val now = System.nanoTime()
-        if (frames == 0) first = started
-        frames++
-        busy += now - started
-        last = now
-    }
-    fun rest(width: Int, height: Int) {
-        if (frames == 0) return
-        val span = (last - first).coerceAtLeast(1L)
-        android.util.Log.d("CapCraft", "scrub %d frames, %.1f fps, %.1f ms a frame at %dx%d".format(frames, frames * 1e9 / span, busy / 1e6 / frames, width, height))
-        frames = 0
-        busy = 0L
-    }
-}
-
-/**
- * Three bitmaps the engine draws into in turn: the one on screen, the one made ahead of it while playing, and one
- * more, so the one on screen is never written mid-frame.
- */
-private class FrameBuffers {
-    private val bitmaps = arrayOfNulls<Bitmap>(3)
-    private var next = 0
-    fun take(): Bitmap? = bitmaps[next]
-    fun put(b: Bitmap) {
-        bitmaps[next] = b
-        next = (next + 1) % bitmaps.size
-    }
-}
-
 @Composable
-private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageBitmap? {
-    var image by remember { mutableStateOf<ImageBitmap?>(null) }
-    val buffers = remember { FrameBuffers() }
-    val meter = remember { ScrubMeter() }
-    val session = vm.session
-    val revision = vm.timeline?.revision
-    LaunchedEffect(session, revision, width, height, vm.playing) {
-        val s = session ?: return@LaunchedEffect
+private fun GpuPreviewEffect(
+    vm: EditorViewModel,
+    doc: org.json.JSONObject?,
+    renderer: GpuPreviewRenderer,
+) {
+    val needCapture = vm.pickColor != null ||
+        vm.panel == Panel.Animation ||
+        vm.panel is Panel.Background ||
+        vm.panel == Panel.BodyEffects
+
+    LaunchedEffect(doc, vm.playing, needCapture) {
+        val currentDoc = doc ?: return@LaunchedEffect
         if (vm.playing) {
-            // which frame of the timeline an instant falls in, and the instant a frame is made for: a quarter of the way
-            // in, as the engine takes the frame nearest the time it is asked for, and the middle was a tie that
-            // rounding settled both ways, so one frame in three came back as the one before it
             val num = (vm.timeline?.fpsNum ?: 30L).coerceAtLeast(1L)
             val den = (vm.timeline?.fpsDen ?: 1L).coerceAtLeast(1L)
-            fun frameAt(us: Long) = us * num / (den * 1_000_000L)
-            fun timeOf(frame: Long) = (4 * frame + 1) * den * 1_000_000L / (4 * num)
-            suspend fun make(frame: Long): Bitmap? {
-                val pic = withContext(Threads.preview) {
-                    runCatching { s.frame(timeOf(frame), width.toUInt(), height.toUInt(), Motion.PLAYING) }.getOrNull()
-                } ?: return null
-                val b = pic.intoBitmap(buffers.take()) ?: return null
-                buffers.put(b)
-                return b
-            }
-            var shown = -1L
-            var ready: Bitmap? = null
-            var readyFrame = -1L
-            var frames = 0
-            var skipped = 0L
-            var since = System.nanoTime()
-            withContext(AndroidUiDispatcher.Main) {
-                while (isActive && vm.playing) {
-                    // each frame of the timeline is made once, while the one before it is on screen, and shown on the
-                    // display frame the playhead reaches it; one the engine was too slow for is skipped, not caught up
-                    // on, so the picture keeps time with the sound
-                    androidx.compose.runtime.withFrameNanos { }
-                    val frame = frameAt(vm.playhead)
-                    if (frame == shown) continue
-                    if (shown >= 0 && frame > shown + 1) skipped += frame - shown - 1
-                    val b = (if (frame == readyFrame) ready else null) ?: make(frame) ?: break
-                    image = b.asImageBitmap()
-                    shown = frame
-                    frames++
-                    val now = System.nanoTime()
-                    if (now - since >= 2_000_000_000L) {
-                        android.util.Log.d("CapCraft", "preview %.1f fps at %dx%d, %d frames skipped".format(frames * 1e9 / (now - since), width, height, skipped))
-                        frames = 0
-                        skipped = 0
-                        since = now
-                    }
-                    readyFrame = frame + 1
-                    ready = make(readyFrame) ?: break
-                }
+            renderer.startPlaybackLoop(currentDoc, num, den)
+            try {
+                awaitCancellation()
+            } finally {
+                renderer.stopPlaybackLoop()
             }
         } else {
-            suspend fun show(at: Long, motion: Motion) {
-                val started = System.nanoTime()
-                val pic = withContext(Threads.preview) {
-                    runCatching { s.frame(at, width.toUInt(), height.toUInt(), motion) }.getOrNull()
-                } ?: return
-                if (motion == Motion.SCRUBBING) meter.add(started)
-                val b = pic.intoBitmap(buffers.take()) ?: return
-                buffers.put(b)
-                vm.lastFrame = b
-                image = b.asImageBitmap()
-            }
+            renderer.stopPlaybackLoop()
             var rest: Job? = null
-            // every frame made is shown, and the next is made for wherever the playhead is by then:
-            // a drag moves it faster than frames are made, and waiting for it to hold still showed few
             snapshotFlow { vm.playhead }.conflate().collect { playhead ->
                 rest?.cancel()
-                // the last frame, not the black just past it, at the very end
                 val end = vm.timeline?.durationUs ?: 0L
                 val at = if (end > 0 && playhead >= end) (end - 34_000).coerceAtLeast(0) else playhead
                 if (SystemClock.uptimeMillis() - vm.scrubbedAt < SCRUB_REST_MS) {
-                    // under a finger, the light scrub copy; once the playhead rests, the exact frame
-                    show(at, Motion.SCRUBBING)
+                    renderer.requestRender(currentDoc, at, Motion.SCRUBBING, captureStill = false)
                     rest = launch {
                         delay(SCRUB_REST_MS)
-                        meter.rest(width, height)
-                        show(at, Motion.STILL)
+                        renderer.requestRender(currentDoc, at, Motion.STILL, captureStill = needCapture)
+                        if (!needCapture) {
+                            delay(250L)
+                            renderer.requestRender(currentDoc, at, Motion.STILL, captureStill = true)
+                        }
                     }
                 } else {
-                    show(at, Motion.STILL)
+                    renderer.requestRender(currentDoc, at, Motion.STILL, captureStill = needCapture)
+                    if (!needCapture) {
+                        rest = launch {
+                            delay(250L)
+                            renderer.requestRender(currentDoc, at, Motion.STILL, captureStill = true)
+                        }
+                    }
                 }
             }
         }
     }
-    return image
 }
 
 @Composable

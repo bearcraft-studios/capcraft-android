@@ -43,6 +43,8 @@ internal object ExportEngine {
         cancelled.set(true)
     }
 
+    fun isRunning(): Boolean = running.get()
+
     fun startVideoExport(session: MobileSession, settings: ExportSettings, listener: ExportListener) {
         if (!running.compareAndSet(false, true)) {
             throw MobileException("An export is already running.")
@@ -65,179 +67,264 @@ internal object ExportEngine {
             val totalUs = view.durationUs
             val frameStepUs = 1_000_000L / fps
             val frameCount = ((totalUs + frameStepUs - 1) / frameStepUs).coerceAtLeast(1L)
+            val sampleRate = 44100
+            val mix = PlaybackEngine.renderMixForExport(doc, totalUs, sampleRate)
 
-            var muxer: MediaMuxer? = null
-            var vCodec: MediaCodec? = null
-            var aCodec: MediaCodec? = null
+            val tExport0 = android.os.SystemClock.uptimeMillis()
+            PerfLog.i("Export", "start ${w}x${h}@${fps}fps hevc=${settings.hevc} br=${bitrate / 1000}kbps dur=${totalUs / 1000}ms audio=${mix != null}")
             try {
-                val mime = if (settings.hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-                val vFmt = MediaFormat.createVideoFormat(mime, w, h).apply {
+                val gpuSucceeded = try {
+                    runVideoExportPass(
+                        useGpu = true,
+                        doc = doc,
+                        outFile = outFile,
+                        w = w,
+                        h = h,
+                        fps = fps,
+                        bitrate = bitrate,
+                        hevc = settings.hevc,
+                        totalUs = totalUs,
+                        frameStepUs = frameStepUs,
+                        frameCount = frameCount,
+                        sampleRate = sampleRate,
+                        mix = mix,
+                        listener = listener,
+                    )
+                } catch (gpuErr: Throwable) {
+                    if (cancelled.get()) throw gpuErr
+                    PerfLog.w("Export", "GPU export fell back to CPU", gpuErr)
+                    outFile.delete()
+                    false
+                }
+
+                if (gpuSucceeded) {
+                    PerfLog.i("Export", "GPU export finished in ${android.os.SystemClock.uptimeMillis() - tExport0}ms")
+                }
+
+                if (!gpuSucceeded && !cancelled.get()) {
+                    val tCpu0 = android.os.SystemClock.uptimeMillis()
+                    PerfLog.i("Export", "running CPU fallback pass")
+                    val cpuOk = runVideoExportPass(
+                        useGpu = false,
+                        doc = doc,
+                        outFile = outFile,
+                        w = w,
+                        h = h,
+                        fps = fps,
+                        bitrate = bitrate,
+                        hevc = settings.hevc,
+                        totalUs = totalUs,
+                        frameStepUs = frameStepUs,
+                        frameCount = frameCount,
+                        sampleRate = sampleRate,
+                        mix = mix,
+                        listener = listener,
+                    )
+                    if (cpuOk) {
+                        PerfLog.i("Export", "CPU export finished in ${android.os.SystemClock.uptimeMillis() - tCpu0}ms")
+                    }
+                }
+
+                if (cancelled.get()) {
+                    outFile.delete()
+                    PerfLog.i("Export", "cancelled")
+                    listener.onFailed("Export cancelled.", true)
+                    return@thread
+                }
+                listener.onProgress(1f)
+                listener.onDone(outFile.absolutePath)
+            } catch (t: Throwable) {
+                PerfLog.w("Export", "failed", t)
+                outFile.delete()
+                listener.onFailed(t.message ?: "Export failed.", cancelled.get())
+            } finally {
+                running.set(false)
+            }
+        }
+    }
+
+    private fun runVideoExportPass(
+        useGpu: Boolean,
+        doc: JSONObject,
+        outFile: File,
+        w: Int,
+        h: Int,
+        fps: Int,
+        bitrate: Int,
+        hevc: Boolean,
+        totalUs: Long,
+        frameStepUs: Long,
+        frameCount: Long,
+        sampleRate: Int,
+        mix: FloatArray?,
+        listener: ExportListener,
+    ): Boolean {
+        var muxer: MediaMuxer? = null
+        var vCodec: MediaCodec? = null
+        var aCodec: MediaCodec? = null
+        var gpuSurface: GpuExportSurface? = null
+        try {
+            val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+            val vFmt = MediaFormat.createVideoFormat(mime, w, h).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            vCodec = try {
+                MediaCodec.createEncoderByType(mime).also { it.configure(vFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) }
+            } catch (_: Throwable) {
+                val avcFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 }
-                vCodec = try {
-                    MediaCodec.createEncoderByType(mime).also { it.configure(vFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) }
-                } catch (_: Throwable) {
-                    val avcFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                        setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                    }
-                    MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also {
-                        it.configure(avcFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    }
+                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also {
+                    it.configure(avcFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 }
-                val surface = vCodec.createInputSurface()
-                vCodec.start()
+            }
+            val surface = vCodec.createInputSurface()
+            vCodec.start()
 
-                val sampleRate = 44100
-                val mix = PlaybackEngine.renderMixForExport(doc, totalUs, sampleRate)
-                var hasAudioTrack = mix != null
-                if (hasAudioTrack) {
-                    runCatching {
-                        val aFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
-                            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
-                            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            if (useGpu) {
+                gpuSurface = GpuExportSurface(surface, max(w, h)).apply { init() }
+            }
+
+            var hasAudioTrack = mix != null
+            if (hasAudioTrack) {
+                runCatching {
+                    val aFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
+                        setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                        setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+                    }
+                    aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                        configure(aFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        start()
+                    }
+                }.onFailure {
+                    aCodec = null
+                    hasAudioTrack = false
+                }
+            }
+
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var vTrack = -1
+            var aTrack = -1
+            var muxerStarted = false
+
+            fun maybeStartMuxer() {
+                if (!muxerStarted && vTrack >= 0 && (!hasAudioTrack || aTrack >= 0)) {
+                    muxer.start()
+                    muxerStarted = true
+                }
+            }
+
+            val vInfo = MediaCodec.BufferInfo()
+            fun drainVideo(eos: Boolean) {
+                if (eos) vCodec.signalEndOfInputStream()
+                while (true) {
+                    val idx = vCodec.dequeueOutputBuffer(vInfo, if (eos) 10_000L else 0L)
+                    if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        if (vTrack < 0) {
+                            vTrack = muxer.addTrack(vCodec.outputFormat)
+                            maybeStartMuxer()
                         }
-                        aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
-                            configure(aFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                            start()
+                    } else if (idx >= 0) {
+                        val buf = vCodec.getOutputBuffer(idx)
+                        if (buf != null && vInfo.size > 0 && (vInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted) {
+                            buf.position(vInfo.offset)
+                            buf.limit(vInfo.offset + vInfo.size)
+                            muxer.writeSampleData(vTrack, buf, vInfo)
                         }
-                    }.onFailure {
-                        aCodec = null
-                        hasAudioTrack = false
+                        vCodec.releaseOutputBuffer(idx, false)
+                        if ((vInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                    } else {
+                        if (!eos) break
                     }
                 }
+            }
 
-                muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                var vTrack = -1
-                var aTrack = -1
-                var muxerStarted = false
-
-                fun maybeStartMuxer() {
-                    if (!muxerStarted && vTrack >= 0 && (!hasAudioTrack || aTrack >= 0)) {
-                        muxer.start()
-                        muxerStarted = true
-                    }
+            val paint = android.graphics.Paint()
+            var fIdx = 0L
+            while (fIdx < frameCount) {
+                if (cancelled.get()) {
+                    return false
                 }
-
-                val vInfo = MediaCodec.BufferInfo()
-                fun drainVideo(eos: Boolean) {
-                    if (eos) vCodec.signalEndOfInputStream()
-                    while (true) {
-                        val idx = vCodec.dequeueOutputBuffer(vInfo, if (eos) 10_000L else 0L)
-                        if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            if (vTrack < 0) {
-                                vTrack = muxer.addTrack(vCodec.outputFormat)
-                                maybeStartMuxer()
-                            }
-                        } else if (idx >= 0) {
-                            val buf = vCodec.getOutputBuffer(idx)
-                            if (buf != null && vInfo.size > 0 && (vInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted) {
-                                buf.position(vInfo.offset)
-                                buf.limit(vInfo.offset + vInfo.size)
-                                muxer.writeSampleData(vTrack, buf, vInfo)
-                            }
-                            vCodec.releaseOutputBuffer(idx, false)
-                            if ((vInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
-                        } else {
-                            if (!eos) break
-                        }
-                    }
-                }
-
-                // Encode video frames onto encoder surface
-                val paint = android.graphics.Paint()
-                var fIdx = 0L
-                while (fIdx < frameCount) {
-                    if (cancelled.get()) {
-                        outFile.delete()
-                        listener.onFailed("Export cancelled.", true)
-                        return@thread
-                    }
-                    val tUs = (fIdx * frameStepUs).coerceAtMost(totalUs)
+                val tUs = (fIdx * frameStepUs).coerceAtMost(totalUs)
+                if (gpuSurface != null) {
+                    gpuSurface.renderFrame(doc, tUs, w, h)
+                } else {
                     val frameBmp = FrameCompositor.renderBitmap(doc, tUs, w, h, null)
                     val canvas = surface.lockCanvas(null)
                     canvas.drawBitmap(frameBmp, 0f, 0f, paint)
                     surface.unlockCanvasAndPost(canvas)
                     frameBmp.recycle()
-                    drainVideo(false)
-                    fIdx++
-                    val frac = if (hasAudioTrack) (fIdx.toFloat() / frameCount) * 0.85f else (fIdx.toFloat() / frameCount)
-                    listener.onProgress(frac.coerceIn(0f, 0.99f))
                 }
-                drainVideo(true)
+                drainVideo(false)
+                fIdx++
+                val frac = if (hasAudioTrack) (fIdx.toFloat() / frameCount) * 0.85f else (fIdx.toFloat() / frameCount)
+                listener.onProgress(frac.coerceIn(0f, 0.99f))
+            }
+            drainVideo(true)
 
-                // Encode audio track if present
-                if (hasAudioTrack && aCodec != null && mix != null) {
-                    val ac = aCodec!!
-                    val aInfo = MediaCodec.BufferInfo()
-                    var offset = 0
-                    var inputDone = false
-                    var outputDone = false
-                    val samplesPerBuf = 1024
-                    while (!outputDone && !cancelled.get()) {
-                        if (!inputDone) {
-                            val inIdx = ac.dequeueInputBuffer(10_000L)
-                            if (inIdx >= 0) {
-                                val ib = ac.getInputBuffer(inIdx)!!
-                                ib.clear()
-                                if (offset >= mix.size) {
-                                    ac.queueInputBuffer(inIdx, 0, 0, (offset * 1_000_000L) / sampleRate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                    inputDone = true
-                                } else {
-                                    val count = min(samplesPerBuf, min(mix.size - offset, ib.remaining() / 2))
-                                    val sb = ib.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                                    for (k in 0 until count) {
-                                        sb.put((mix[offset + k].coerceIn(-1f, 1f) * 32767f).roundToInt().toShort())
-                                    }
-                                    val ptsUs = (offset * 1_000_000L) / sampleRate
-                                    offset += count
-                                    ac.queueInputBuffer(inIdx, 0, count * 2, ptsUs, 0)
+            if (hasAudioTrack && aCodec != null && mix != null) {
+                val ac = aCodec!!
+                val aInfo = MediaCodec.BufferInfo()
+                var offset = 0
+                var inputDone = false
+                var outputDone = false
+                val samplesPerBuf = 1024
+                while (!outputDone && !cancelled.get()) {
+                    if (!inputDone) {
+                        val inIdx = ac.dequeueInputBuffer(10_000L)
+                        if (inIdx >= 0) {
+                            val ib = ac.getInputBuffer(inIdx)!!
+                            ib.clear()
+                            if (offset >= mix.size) {
+                                ac.queueInputBuffer(inIdx, 0, 0, (offset * 1_000_000L) / sampleRate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                val count = min(samplesPerBuf, min(mix.size - offset, ib.remaining() / 2))
+                                val sb = ib.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                                for (k in 0 until count) {
+                                    sb.put((mix[offset + k].coerceIn(-1f, 1f) * 32767f).roundToInt().toShort())
                                 }
+                                val ptsUs = (offset * 1_000_000L) / sampleRate
+                                offset += count
+                                ac.queueInputBuffer(inIdx, 0, count * 2, ptsUs, 0)
                             }
-                        }
-                        val outIdx = ac.dequeueOutputBuffer(aInfo, 10_000L)
-                        if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            if (aTrack < 0) {
-                                aTrack = muxer.addTrack(ac.outputFormat)
-                                maybeStartMuxer()
-                            }
-                        } else if (outIdx >= 0) {
-                            val ob = ac.getOutputBuffer(outIdx)
-                            if (ob != null && aInfo.size > 0 && (aInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted) {
-                                ob.position(aInfo.offset)
-                                ob.limit(aInfo.offset + aInfo.size)
-                                muxer.writeSampleData(aTrack, ob, aInfo)
-                            }
-                            ac.releaseOutputBuffer(outIdx, false)
-                            if ((aInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
                         }
                     }
-                    listener.onProgress(0.99f)
+                    val outIdx = ac.dequeueOutputBuffer(aInfo, 10_000L)
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        if (aTrack < 0) {
+                            aTrack = muxer.addTrack(ac.outputFormat)
+                            maybeStartMuxer()
+                        }
+                    } else if (outIdx >= 0) {
+                        val ob = ac.getOutputBuffer(outIdx)
+                        if (ob != null && aInfo.size > 0 && (aInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted) {
+                            ob.position(aInfo.offset)
+                            ob.limit(aInfo.offset + aInfo.size)
+                            muxer.writeSampleData(aTrack, ob, aInfo)
+                        }
+                        ac.releaseOutputBuffer(outIdx, false)
+                        if ((aInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
+                    }
                 }
-
-                if (cancelled.get()) {
-                    outFile.delete()
-                    listener.onFailed("Export cancelled.", true)
-                    return@thread
-                }
-                if (muxerStarted) muxer.stop()
-                listener.onProgress(1f)
-                listener.onDone(outFile.absolutePath)
-            } catch (t: Throwable) {
-                outFile.delete()
-                listener.onFailed(t.message ?: "Export failed.", cancelled.get())
-            } finally {
-                runCatching { vCodec?.stop(); vCodec?.release() }
-                runCatching { aCodec?.stop(); aCodec?.release() }
-                runCatching { muxer?.release() }
-                running.set(false)
+                listener.onProgress(0.99f)
             }
+
+            if (cancelled.get()) return false
+            if (muxerStarted) muxer.stop()
+            return true
+        } finally {
+            runCatching { gpuSurface?.release() }
+            runCatching { vCodec?.stop(); vCodec?.release() }
+            runCatching { aCodec?.stop(); aCodec?.release() }
+            runCatching { muxer?.release() }
         }
     }
 
