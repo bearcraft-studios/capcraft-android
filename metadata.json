@@ -1,0 +1,6 @@
+{
+  "name": "CapCraft",
+  "description": "Mobile video and photo editor with multi-track timeline, keyframe animations, filters, effects, transitions, audio tools, and MP4/GIF export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
