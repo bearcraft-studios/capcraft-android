@@ -67,6 +67,8 @@ internal class VideoSurfaceDecoder(val path: String) {
     var videoFps: Int = 0
         private set
 
+    private var effectivePath: String = path
+
     fun init(): Boolean {
         if (consecutiveErrors >= 3) return false
         if (codec != null && oesTexId != 0) return true
@@ -92,7 +94,9 @@ internal class VideoSurfaceDecoder(val path: String) {
             surface = Surface(st)
 
             val ext = MediaExtractor()
-            ext.setDataSource(path)
+            val src = Media3TranscodeFallback.cachedNormalizedPath(path) ?: effectivePath
+            effectivePath = src
+            ext.setDataSource(src)
             var track = -1
             var format: MediaFormat? = null
             for (i in 0 until ext.trackCount) {
@@ -146,12 +150,19 @@ internal class VideoSurfaceDecoder(val path: String) {
             consecutiveErrors = 0
             pumpNeedsReinit = false
             synchronized(frameLock) { pendingTexCount = 0 }
-            val shortName = path.substringAfterLast('/')
+            val shortName = src.substringAfterLast('/')
             PerfLog.i("Decoder", "init OK '$shortName' ${videoWidth}x${videoHeight}@${fpsHint}fps mime=$mime codec=${mc.name} dur=${durationUs / 1000}ms")
             true
         } catch (t: Throwable) {
-            PerfLog.w("Decoder", "init FAILED '${path.substringAfterLast('/')}'", t)
+            PerfLog.w("Decoder", "init FAILED '${effectivePath.substringAfterLast('/')}'", t)
             release()
+            if (effectivePath == path) {
+                val fallback = Media3TranscodeFallback.normalizeToMp4(path)
+                if (fallback != null && fallback != effectivePath) {
+                    effectivePath = fallback
+                    return init()
+                }
+            }
             consecutiveErrors++
             false
         }

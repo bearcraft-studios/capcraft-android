@@ -10,6 +10,12 @@ junit = "4.13.2"
 androidsvg = "1.4"
 lottie = "6.7.1"
 filament = "1.70.1"
+commonsCompress = "1.28.0"
+media3 = "1.11.1"
+mlkitPose = "18.0.0-beta5"
+mlkitFace = "16.1.7"
+rive = "11.17.2"
+startupRuntime = "1.1.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -26,6 +32,14 @@ androidsvg = { group = "com.caverock", name = "androidsvg-aar", version.ref = "a
 lottie = { group = "com.airbnb.android", name = "lottie", version.ref = "lottie" }
 filament-android = { group = "com.google.android.filament", name = "filament-android", version.ref = "filament" }
 filament-gltfio = { group = "com.google.android.filament", name = "gltfio-android", version.ref = "filament" }
+commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commonsCompress" }
+androidx-media3-transformer = { group = "androidx.media3", name = "media3-transformer", version.ref = "media3" }
+androidx-media3-effect = { group = "androidx.media3", name = "media3-effect", version.ref = "media3" }
+androidx-media3-common = { group = "androidx.media3", name = "media3-common", version.ref = "media3" }
+mlkit-pose-detection = { group = "com.google.mlkit", name = "pose-detection", version.ref = "mlkitPose" }
+mlkit-face-detection = { group = "com.google.mlkit", name = "face-detection", version.ref = "mlkitFace" }
+rive-android = { group = "app.rive", name = "rive-android", version.ref = "rive" }
+androidx-startup-runtime = { group = "androidx.startup", name = "startup-runtime", version.ref = "startupRuntime" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

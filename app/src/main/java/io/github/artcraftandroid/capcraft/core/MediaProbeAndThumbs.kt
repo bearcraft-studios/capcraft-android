@@ -135,23 +135,46 @@ internal object MediaProbe {
             val rawH = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             val rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             val swap = rot == 90 || rot == 270
-            val w = if (swap) rawH else rawW
-            val h = if (swap) rawW else rawH
-            val kind = when {
+            var w = if (swap) rawH else rawW
+            var h = if (swap) rawW else rawH
+            var kind = when {
                 hasVideo || (w > 0 && h > 0) -> "video"
                 hasAudio || ext in AUDIO_EXT -> "audio"
-                else -> throw MobileException("Unsupported media file.")
+                else -> ""
             }
+            var durUs = (durMs * 1000L).coerceAtLeast(if (kind == "audio") 100_000L else 0L)
+            var audioPresent = hasAudio || kind == "audio"
+            if (kind.isEmpty() || (kind == "video" && (w <= 0 || h <= 0)) || durUs <= 0L) {
+                NativeRustBridge.probeMediaFfmpeg(path)?.let { ff ->
+                    if (kind.isEmpty()) kind = ff.kind
+                    if (w <= 0 || h <= 0) {
+                        w = ff.width
+                        h = ff.height
+                    }
+                    if (durUs <= 0L && ff.durationUs > 0L) durUs = ff.durationUs
+                    audioPresent = audioPresent || ff.hasAudio
+                }
+            }
+            if (kind.isEmpty() || (kind == "video" && (w <= 0 || h <= 0))) {
+                Media3TranscodeFallback.normalizeToMp4(path)?.let { m3Path ->
+                    if (m3Path != path) return probe(m3Path)
+                }
+            }
+            if (kind.isEmpty()) throw MobileException("Unsupported media file.")
             ProbedMedia(
                 kind = kind,
-                durationUs = (durMs * 1000L).coerceAtLeast(if (kind == "audio") 100_000L else 0L),
+                durationUs = durUs,
                 width = w.coerceAtLeast(0),
                 height = h.coerceAtLeast(0),
-                hasAudio = hasAudio || kind == "audio",
+                hasAudio = audioPresent,
             )
         } catch (e: MobileException) {
             throw e
         } catch (_: Throwable) {
+            NativeRustBridge.probeMediaFfmpeg(path)?.let { return it }
+            Media3TranscodeFallback.normalizeToMp4(path)?.let { m3Path ->
+                if (m3Path != path) return probe(m3Path)
+            }
             if (ext in AUDIO_EXT) ProbedMedia("audio", 5_000_000L, 0, 0, true)
             else throw MobileException("Could not open that file.")
         } finally {
@@ -215,27 +238,40 @@ internal object MediaProbe {
         val bucketUs = (atUs.coerceAtLeast(0L) / 33_000L) * 33_000L
         val key = "$path#$bucketUs#$targetWidth"
         MediaCaches.getFrame(key)?.let { return it }
-        val mmr = MediaCaches.retrieverFor(path) ?: return null
-        return try {
-            val frame = synchronized(mmr) {
-                mmr.getFrameAtTime(atUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: mmr.getFrameAtTime(atUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
-                    ?: mmr.getFrameAtTime(0L)
-            } ?: return null
-            val out = if (frame.width > targetWidth && targetWidth > 0) {
-                val h = (frame.height.toFloat() * targetWidth / frame.width).roundToInt().coerceAtLeast(2)
-                Bitmap.createScaledBitmap(frame, targetWidth, h, true).also {
-                    if (it !== frame) frame.recycle()
+        val mmr = MediaCaches.retrieverFor(path)
+        var rawFrame: Bitmap? = null
+        if (mmr != null) {
+            rawFrame = try {
+                synchronized(mmr) {
+                    mmr.getFrameAtTime(atUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: mmr.getFrameAtTime(atUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
+                        ?: mmr.getFrameAtTime(0L)
                 }
-            } else {
-                frame
+            } catch (_: Throwable) {
+                MediaCaches.invalidateRetriever(path)
+                null
             }
-            MediaCaches.putFrame(key, out)
-            out
-        } catch (_: Throwable) {
-            MediaCaches.invalidateRetriever(path)
-            null
         }
+        if (rawFrame == null) {
+            rawFrame = NativeRustBridge.decodeMediaFrameFfmpeg(path, atUs.coerceAtLeast(0L))
+        }
+        if (rawFrame == null) {
+            val m3Path = Media3TranscodeFallback.cachedNormalizedPath(path) ?: Media3TranscodeFallback.normalizeToMp4(path)
+            if (m3Path != null && m3Path != path) {
+                return decodeVideoFrame(m3Path, atUs, targetWidth)
+            }
+        }
+        val frame = rawFrame ?: return null
+        val out = if (frame.width > targetWidth && targetWidth > 0) {
+            val h = (frame.height.toFloat() * targetWidth / frame.width).roundToInt().coerceAtLeast(2)
+            Bitmap.createScaledBitmap(frame, targetWidth, h, true).also {
+                if (it !== frame) frame.recycle()
+            }
+        } else {
+            frame
+        }
+        MediaCaches.putFrame(key, out)
+        return out
     }
 
     fun still(path: String, atUs: Long, width: UInt): Picture {
@@ -292,14 +328,21 @@ internal object MediaProbe {
             val step = (end - start).toDouble() / n.coerceAtLeast(1)
             val paint = Paint(Paint.FILTER_BITMAP_FLAG)
             val mmr = MediaMetadataRetriever()
+            val mmrReady = runCatching { mmr.setDataSource(path); true }.getOrDefault(false)
             try {
-                mmr.setDataSource(path)
                 for (i in 0 until n) {
                     val t = start + ((i + 0.5) * step).toLong()
-                    val bmp = runCatching {
-                        mmr.getFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                            ?: mmr.getFrameAtTime(t, MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
-                    }.getOrNull()
+                    val bmp = (if (mmrReady) {
+                        runCatching {
+                            mmr.getFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                ?: mmr.getFrameAtTime(t, MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
+                        }.getOrNull()
+                    } else null) ?: NativeRustBridge.decodeMediaFrameFfmpeg(
+                        path = path,
+                        atUs = t,
+                        knownWidth = probe?.width ?: 0,
+                        knownHeight = probe?.height ?: 0,
+                    )
                     if (bmp != null) {
                         val dst = android.graphics.Rect(i * tileW, 0, (i + 1) * tileW, tileH)
                         canvas.drawBitmap(bmp, null, dst, paint)
@@ -381,7 +424,18 @@ internal object MediaProbe {
     /**
      * Decodes a file's audio track into mono float PCM [-1, 1] resampled cleanly to [targetRate].
      */
-    fun decodeMonoPcm(path: String, targetRate: Int = 22050, maxSeconds: Int = 300): Pair<FloatArray, Int> {
+    fun decodeMonoPcm(path: String, targetRate: Int = 22050, maxSeconds: Int = 300): Pair<FloatArray, Int> =
+        decodeMonoPcmRange(path, targetRate, startSeconds = 0.0, maxSeconds = maxSeconds.toDouble())
+
+    /**
+     * Decodes [maxSeconds] of mono float PCM [-1, 1] starting near [startSeconds], resampled to [targetRate].
+     */
+    fun decodeMonoPcmRange(
+        path: String,
+        targetRate: Int = 16000,
+        startSeconds: Double = 0.0,
+        maxSeconds: Double = 1800.0,
+    ): Pair<FloatArray, Int> {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         return try {
@@ -399,6 +453,10 @@ internal object MediaProbe {
             }
             if (trackIdx < 0 || format == null) return FloatArray(0) to targetRate
             extractor.selectTrack(trackIdx)
+            val startUs = (startSeconds.coerceAtLeast(0.0) * 1_000_000.0).toLong()
+            if (startUs > 0L) {
+                extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
             val mime = format.getString(MediaFormat.KEY_MIME)!!
             val srcRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1) else 1
@@ -410,7 +468,7 @@ internal object MediaProbe {
             codec.configure(format, null, null, 0)
             codec.start()
 
-            val maxOutSamples = targetRate * maxSeconds
+            val maxOutSamples = (targetRate.toDouble() * maxSeconds.coerceAtLeast(0.1)).toInt().coerceAtLeast(1)
             var buf = FloatArray(min(maxOutSamples, max(targetRate * 8, 16384)))
             var bufSize = 0
             val info = MediaCodec.BufferInfo()
@@ -418,7 +476,7 @@ internal object MediaProbe {
             var outputDone = false
             var actualSrcRate = srcRate
             var ratio = actualSrcRate.toDouble() / targetRate.toDouble()
-            val maxSrcSamples = actualSrcRate.toLong() * maxSeconds
+            val maxSrcSamples = (actualSrcRate.toDouble() * maxSeconds.coerceAtLeast(0.1)).toLong().coerceAtLeast(1L)
             var srcCount = 0L
             var prevSample = 0f
             var hasPrev = false
@@ -471,6 +529,10 @@ internal object MediaProbe {
                     if (ob != null && info.size > 0) {
                         ob.position(info.offset)
                         ob.limit(info.offset + info.size)
+                        val ptsUs = info.presentationTimeUs
+                        val skipSamples = if (startUs > 0L && ptsUs < startUs && srcCount == 0L) {
+                            ((startUs - ptsUs) * actualSrcRate / 1_000_000L).toInt().coerceAtLeast(0)
+                        } else 0
                         val slice = ob.slice().order(ByteOrder.LITTLE_ENDIAN)
                         if (pcmEncoding == android.media.AudioFormat.ENCODING_PCM_FLOAT) {
                             val fb = slice.asFloatBuffer()
@@ -478,7 +540,7 @@ internal object MediaProbe {
                             for (f in 0 until frames) {
                                 var sum = 0f
                                 for (c in 0 until channels) sum += fb.get()
-                                pushMonoSample(sum / channels)
+                                if (f >= skipSamples) pushMonoSample(sum / channels)
                             }
                         } else {
                             val sb = slice.asShortBuffer()
@@ -486,7 +548,7 @@ internal object MediaProbe {
                             for (f in 0 until frames) {
                                 var sum = 0f
                                 for (c in 0 until channels) sum += sb.get() / 32768f
-                                pushMonoSample(sum / channels)
+                                if (f >= skipSamples) pushMonoSample(sum / channels)
                             }
                         }
                     }

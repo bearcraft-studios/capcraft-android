@@ -312,6 +312,7 @@ private fun groupTools(vm: EditorViewModel, id: String, pickers: Pickers): List<
         Tool("addoverlay", "Add overlay", LucideIcons.SquarePlus) { pickers.single { vm.addFile(it, asAudio = false) } },
         Tool("addvector", "SVG / Lottie", LucideIcons.Shapes) { vm.panel = Panel.Vector3D(0) },
         Tool("add3d", "3D / Three.js", LucideIcons.Sparkles) { vm.panel = Panel.Vector3D(2) },
+        Tool("addrive", "Rive", LucideIcons.WandSparkles) { vm.panel = Panel.Vector3D(4) },
     )
     "filters" -> listOf(
         Tool("filterlayer", "Filters", LucideIcons.Blend) { vm.panel = Panel.Packages("filter", Panel.Target.Layer) },
@@ -561,12 +562,13 @@ private fun clipTools(vm: EditorViewModel, clip: ClipView, row: RowKind, pickers
                 vm.chosen = setOf(clip.id)
             },
         )
-        "svg", "lottie", "model3d", "threejs" -> listOfNotNull(
+        "svg", "lottie", "model3d", "threejs", "rive" -> listOfNotNull(
             Tool("addvector3d", "Vector & 3D", LucideIcons.Shapes) {
                 val tab = when (clip.kind) {
                     "lottie" -> 1
                     "model3d" -> 2
                     "threejs" -> 3
+                    "rive" -> 4
                     else -> 0
                 }
                 vm.select(null)

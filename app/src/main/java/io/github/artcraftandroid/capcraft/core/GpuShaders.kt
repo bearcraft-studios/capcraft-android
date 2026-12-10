@@ -39,6 +39,8 @@ internal object GpuShaders {
     const val EFFECT_HALFTONE = 20
     const val EFFECT_RAINBOW = 21
     const val EFFECT_MIRROR_SPLIT = 22
+    const val EFFECT_RETOUCH = 23
+    const val EFFECT_BODY = 24
 
     const val BLEND_NORMAL = 0
     const val BLEND_MULTIPLY = 1
@@ -83,6 +85,7 @@ internal object GpuShaders {
         out vec2 vTexCoord;
         out vec2 vLocalCoord;
         out vec2 vScreenUv;
+        out vec2 vCutoutCoord;
         void main() {
             vec4 pos = uMvpMatrix * vec4(aPos, 0.0, 1.0);
             gl_Position = pos;
@@ -91,6 +94,7 @@ internal object GpuShaders {
             vLocalCoord = aTexCoord;
             float cx = mix(uCropRect.x, uCropRect.z, aTexCoord.x);
             float cy = mix(uCropRect.w, uCropRect.y, aTexCoord.y);
+            vCutoutCoord = vec2(cx, 1.0 - cy);
             vTexCoord = (uTexMatrix * vec4(cx, cy, 0.0, 1.0)).xy;
         }
         """.trimIndent()
@@ -104,6 +108,7 @@ internal object GpuShaders {
         varying vec2 vTexCoord;
         varying vec2 vLocalCoord;
         varying vec2 vScreenUv;
+        varying vec2 vCutoutCoord;
         void main() {
             vec4 pos = uMvpMatrix * vec4(aPos, 0.0, 1.0);
             gl_Position = pos;
@@ -112,6 +117,7 @@ internal object GpuShaders {
             vLocalCoord = aTexCoord;
             float cx = mix(uCropRect.x, uCropRect.z, aTexCoord.x);
             float cy = mix(uCropRect.w, uCropRect.y, aTexCoord.y);
+            vCutoutCoord = vec2(cx, 1.0 - cy);
             vTexCoord = (uTexMatrix * vec4(cx, cy, 0.0, 1.0)).xy;
         }
         """.trimIndent()
@@ -190,11 +196,14 @@ internal object GpuShaders {
             uniform float uTimeSec;
             uniform int uBlendMode;
             uniform vec2 uTexelSize;
+            uniform sampler2D uCutoutTex;
+            uniform int uHasCutout;
             uniform vec4 uTintColor;
             uniform vec4 uFlashColor;
             $inKw vec2 vTexCoord;
             $inKw vec2 vLocalCoord;
             $inKw vec2 vScreenUv;
+            $inKw vec2 vCutoutCoord;
             ${outDecl}
             $lutBody
 
@@ -371,10 +380,53 @@ internal object GpuShaders {
                 if (uEffectMode == 11) {
                     vec2 dir = uEffectDir * uTexelSize * max(uEffectAmount, 1.0) * 0.25;
                     vec4 acc = vec4(0.0);
-                    for (int i = -4; i <= 4; i++) {
-                        acc += $texFn(uTexture, clamp(uv + dir * float(i), 0.0, 1.0));
+                    int iStart = (uEffectParams.x > 0.5) ? 0 : ((uEffectParams.x < -0.5) ? -8 : -4);
+                    int iEnd = (uEffectParams.x > 0.5) ? 8 : ((uEffectParams.x < -0.5) ? 0 : 4);
+                    for (int i = -8; i <= 8; i++) {
+                        if (i >= iStart && i <= iEnd) {
+                            acc += $texFn(uTexture, clamp(uv + dir * float(i), 0.0, 1.0));
+                        }
                     }
                     return acc / 9.0;
+                }
+                if (uEffectMode == 23) {
+                    vec4 c = $texFn(uTexture, uv);
+                    float soften = clamp(uEffectAmount, 0.0, 1.0);
+                    float brighten = clamp(uEffectParams.x, 0.0, 1.0);
+                    vec2 fc = uEffectParams.yz;
+                    float fr = uEffectParams.w;
+                    float faceW = 1.0;
+                    if (fr > 0.01) {
+                        vec2 d = (vLocalCoord - fc) / vec2(fr, fr * 1.25);
+                        faceW = 1.0 - smoothstep(0.65, 1.15, length(d));
+                    }
+                    float y = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+                    float cb = (c.b - y) * 0.564 + 0.5;
+                    float cr = (c.r - y) * 0.713 + 0.5;
+                    float skin = smoothstep(0.32, 0.42, cb) * (1.0 - smoothstep(0.49, 0.56, cb))
+                               * smoothstep(0.51, 0.56, cr) * (1.0 - smoothstep(0.66, 0.74, cr));
+                    float weight = (fr > 0.01) ? mix(faceW * 0.40, faceW, skin) : skin;
+                    if (soften > 0.01 && weight > 0.01) {
+                        vec2 stepPx = uTexelSize * (1.5 + soften * 2.5);
+                        vec3 acc = vec3(0.0);
+                        float wSum = 0.0;
+                        for (int dy = -1; dy <= 1; dy++) {
+                            for (int dx = -1; dx <= 1; dx++) {
+                                vec3 s = $texFn(uTexture, clamp(uv + vec2(float(dx), float(dy)) * stepPx, 0.0, 1.0)).rgb;
+                                float diff = length(s - c.rgb);
+                                float bw = exp(-diff * diff * 28.0);
+                                acc += s * bw;
+                                wSum += bw;
+                            }
+                        }
+                        vec3 smoothCol = acc / max(wSum, 0.001);
+                        c.rgb = mix(c.rgb, smoothCol, soften * 0.85 * weight);
+                    }
+                    if (brighten > 0.01 && weight > 0.01) {
+                        float lift = brighten * 0.24 * weight;
+                        c.rgb = clamp(c.rgb * (1.0 + lift * 0.55) + vec3(lift * 0.14), 0.0, 1.0);
+                    }
+                    return c;
                 }
                 if (uEffectMode == 12) {
                     float amt = clamp(uEffectAmount, 0.05, 1.0);
@@ -492,11 +544,76 @@ internal object GpuShaders {
                 } else if (uEffectMode == 21) {
                     vec3 rb = hsv2rgb(vec3(fract(vLocalCoord.x * 0.7 + vLocalCoord.y * 0.3 + uTimeSec * 0.35), 0.85, 1.0));
                     col.rgb = mix(col.rgb, col.rgb * rb * 1.25, clamp(uEffectAmount, 0.0, 1.0) * 0.65);
+                } else if (uEffectMode == 24) {
+                    float fg = (uHasCutout != 0)
+                        ? $texFn(uCutoutTex, clamp(vCutoutCoord, 0.0, 1.0)).r
+                        : (1.0 - smoothstep(0.24, 0.44, length((vLocalCoord - vec2(0.5, 0.46)) * vec2(1.45, 0.95))));
+                    vec2 cs = vec2(max(uTexelSize.x * 2.5, 0.006), max(uTexelSize.y * 2.5, 0.006));
+                    float fn = (uHasCutout != 0) ? $texFn(uCutoutTex, clamp(vCutoutCoord + vec2(0.0, -cs.y), 0.0, 1.0)).r : fg;
+                    float fs = (uHasCutout != 0) ? $texFn(uCutoutTex, clamp(vCutoutCoord + vec2(0.0, cs.y), 0.0, 1.0)).r : fg;
+                    float fw = (uHasCutout != 0) ? $texFn(uCutoutTex, clamp(vCutoutCoord + vec2(-cs.x, 0.0), 0.0, 1.0)).r : fg;
+                    float fe = (uHasCutout != 0) ? $texFn(uCutoutTex, clamp(vCutoutCoord + vec2(cs.x, 0.0), 0.0, 1.0)).r : fg;
+                    float avgFg = (fn + fs + fw + fe) * 0.25;
+                    float edge = clamp((abs(fg - fn) + abs(fg - fs) + abs(fg - fw) + abs(fg - fe)) * 1.4, 0.0, 1.0);
+                    float halo = clamp(smoothstep(0.08, 0.65, avgFg) * (1.0 - smoothstep(0.45, 0.92, fg)) * 1.4, 0.0, 1.0);
+                    int bKind = int(uEffectParams.x + 0.5);
+                    if (bKind == 1) {
+                        vec2 bs = uTexelSize * 6.0;
+                        vec3 bg = col.rgb * 0.20;
+                        bg += $texFn(uTexture, clamp(vTexCoord + vec2(-bs.x, -bs.y), 0.0, 1.0)).rgb * 0.10;
+                        bg += $texFn(uTexture, clamp(vTexCoord + vec2(0.0, -bs.y), 0.0, 1.0)).rgb * 0.10;
+                        bg += $texFn(uTexture, clamp(vTexCoord + vec2(bs.x, -bs.y), 0.0, 1.0)).rgb * 0.10;
+                        bg += $texFn(uTexture, clamp(vTexCoord + vec2(-bs.x, 0.0), 0.0, 1.0)).rgb * 0.10;
+                        bg += $texFn(uTexture, clamp(vTexCoord + vec2(bs.x, 0.0), 0.0, 1.0)).rgb * 0.10;
+                        bg += $texFn(uTexture, clamp(vTexCoord + vec2(-bs.x, bs.y), 0.0, 1.0)).rgb * 0.10;
+                        bg += $texFn(uTexture, clamp(vTexCoord + vec2(0.0, bs.y), 0.0, 1.0)).rgb * 0.10;
+                        bg += $texFn(uTexture, clamp(vTexCoord + vec2(bs.x, bs.y), 0.0, 1.0)).rgb * 0.10;
+                        col.rgb = mix(bg, col.rgb, fg);
+                    } else if (bKind == 2) {
+                        vec3 gray = vec3(dot(col.rgb, vec3(0.299, 0.587, 0.114)));
+                        col.rgb = mix(gray, col.rgb, fg);
+                    } else if (bKind == 3) {
+                        float vig = 1.0 - 0.52 * length(vLocalCoord - vec2(0.5));
+                        col.rgb = mix(col.rgb * 0.25 * clamp(vig, 0.35, 1.0), col.rgb * 1.08, fg);
+                    } else if (bKind == 4) {
+                        vec3 bg = col.rgb * 0.42;
+                        vec3 neonCol = mix(vec3(0.0, 0.92, 0.90), vec3(1.0, 0.22, 0.85), 0.5 + 0.5 * sin(uTimeSec * 4.0 + vLocalCoord.y * 9.0));
+                        col.rgb = clamp(mix(bg, col.rgb, fg) + neonCol * (edge * 0.95 + halo * 0.45), 0.0, 1.0);
+                    } else if (bKind == 5) {
+                        vec3 bg = col.rgb * 0.52;
+                        float wave = 0.65 + 0.35 * sin(uTimeSec * 5.0 - avgFg * 8.0);
+                        col.rgb = clamp(mix(bg, col.rgb, fg) + vec3(1.0, 0.78, 0.26) * (halo * 0.85 + edge * 0.45) * wave, 0.0, 1.0);
+                    } else if (bKind == 6) {
+                        vec3 bg = col.rgb * 0.50;
+                        float stripe = step(0.35, fract(vLocalCoord.y * 22.0 - uTimeSec * 1.8));
+                        vec3 lineCol = mix(vec3(1.0, 0.25, 1.0), vec3(0.0, 0.95, 0.88), stripe);
+                        col.rgb = clamp(mix(bg, col.rgb, fg) + lineCol * (edge * 0.9 + halo * 0.35), 0.0, 1.0);
+                    } else if (bKind == 7) {
+                        vec3 bg = mix(col.rgb, vec3(0.84, 0.76, 0.98), 0.38);
+                        col.rgb = clamp(mix(bg, col.rgb, fg) + vec3(0.95, 0.82, 1.0) * halo * 0.38, 0.0, 1.0);
+                    } else if (bKind == 8) {
+                        vec3 rb = hsv2rgb(vec3(fract(vLocalCoord.x * 0.4 + uTimeSec * 0.45), 0.85, 1.0));
+                        vec3 bg = mix(col.brg, col.rgb * rb * 1.15, 0.6);
+                        col.rgb = mix(bg, col.rgb, fg);
+                    } else if (bKind == 9) {
+                        float row = floor(vLocalCoord.y * 28.0);
+                        float jit = (hash12(vec2(row, floor(uTimeSec * 16.0))) - 0.5) * 0.035;
+                        float r = $texFn(uTexture, clamp(vTexCoord + vec2(0.014 + jit, 0.0), 0.0, 1.0)).r;
+                        float b = $texFn(uTexture, clamp(vTexCoord - vec2(0.014 - jit, 0.0), 0.0, 1.0)).b;
+                        vec3 bg = vec3(r, col.g * 0.85, b);
+                        col.rgb = mix(bg, col.rgb, fg);
+                    } else if (bKind == 10) {
+                        vec3 post = floor(col.rgb * 4.0 + 0.5) / 4.0;
+                        vec3 ink = clamp(post - vec3(edge * 0.85), 0.0, 1.0);
+                        vec3 subj = clamp((col.rgb - 0.5) * 1.32 + 0.5, 0.0, 1.0);
+                        col.rgb = mix(ink, subj, fg);
+                    }
                 }
                 if (uFlashColor.a > 0.001) {
                     col.rgb = mix(col.rgb, uFlashColor.rgb, uFlashColor.a);
                 }
-                float a = col.a * uOpacity * maskAlpha();
+                float cutoutAlpha = (uHasCutout != 0 && uEffectMode != 24) ? $texFn(uCutoutTex, clamp(vCutoutCoord, 0.0, 1.0)).r : 1.0;
+                float a = col.a * uOpacity * maskAlpha() * cutoutAlpha;
                 if (a <= 0.001) discard;
                 if (uBlendMode > 0) {
                     vec4 dst = $texFn(uBackdropTex, clamp(vScreenUv, 0.0, 1.0));
@@ -542,6 +659,8 @@ internal object GpuShaders {
         val uTexelSize: Int
         val uTintColor: Int
         val uFlashColor: Int
+        val uCutoutTex: Int
+        val uHasCutout: Int
 
         init {
             var compiledEs3 = es3Requested
@@ -588,6 +707,8 @@ internal object GpuShaders {
             uTexelSize = GLES20.glGetUniformLocation(id, "uTexelSize")
             uTintColor = GLES20.glGetUniformLocation(id, "uTintColor")
             uFlashColor = GLES20.glGetUniformLocation(id, "uFlashColor")
+            uCutoutTex = GLES20.glGetUniformLocation(id, "uCutoutTex")
+            uHasCutout = GLES20.glGetUniformLocation(id, "uHasCutout")
         }
 
         fun release() {

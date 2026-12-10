@@ -452,6 +452,10 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
         edit(select = { it.createdId.ifEmpty { null } }) { addThreeJs(template, name, hue, playhead) }
     }
 
+    fun addRivePreset(source: String, name: String) {
+        edit(select = { it.createdId.ifEmpty { null } }) { addRive(source, name, playhead) }
+    }
+
     fun importVectorOr3D(uri: Uri, expectedKind: String) {
         val s = session ?: return
         viewModelScope.launch {
@@ -477,6 +481,12 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
                             val ext = file.extension.lowercase()
                             require(ext == "glb" || ext == "gltf") { "Choose a .glb or .gltf 3D model" }
                             s.addModel3D(file.absolutePath, title, playhead)
+                        }
+                        "rive" -> {
+                            require(file.extension.equals("riv", ignoreCase = true) || file.length() > 8L) {
+                                "Choose a valid .riv file"
+                            }
+                            s.addRive(file.absolutePath, title, playhead)
                         }
                         else -> error("Unsupported asset kind")
                     }

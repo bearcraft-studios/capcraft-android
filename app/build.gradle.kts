@@ -31,6 +31,9 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             signingConfig = signingConfigs.getByName("debugConfig")
+            ndk {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
         }
         release {
             isMinifyEnabled = true
@@ -47,6 +50,16 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            pickFirsts += listOf("**/libc++_shared.so")
+        }
+        dex {
+            useLegacyPackaging = true
+        }
     }
 }
 
@@ -65,5 +78,13 @@ dependencies {
     implementation(libs.lottie)
     implementation(libs.filament.android)
     implementation(libs.filament.gltfio)
+    implementation(libs.commons.compress)
+    implementation(libs.androidx.media3.transformer)
+    implementation(libs.androidx.media3.effect)
+    implementation(libs.androidx.media3.common)
+    implementation(libs.mlkit.pose.detection)
+    implementation(libs.mlkit.face.detection)
+    implementation(libs.rive.android)
+    implementation(libs.androidx.startup.runtime)
     testImplementation(libs.junit)
 }

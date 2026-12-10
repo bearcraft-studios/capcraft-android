@@ -229,19 +229,29 @@ fun init(filesDir: String, cacheDir: String) {
     EngineEnv.modelsDir = File(fDir, "models").apply { mkdirs() }
     EngineEnv.initialized = true
     EngineEnv.appContext?.let { AutoAdaptiveGovernor.init(it) }
+    NativeRustBridge.ensureLoaded()
     EngineCatalogue.reloadLooks()
     ProjectLibrary.purgeExpiredTrash()
 }
 
-fun engineVersion(): String = "CapCraft Pure-Kotlin 1.0"
+fun engineVersion(): String =
+    if (NativeRustBridge.isAvailable) "CapCraft Rust+${NativeRustBridge.cachedVersion}"
+    else "CapCraft Pure-Kotlin 1.0"
 
 fun trimMemory(level: Int = android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
     AutoAdaptiveGovernor.onTrimMemory(level)
     val evictAll = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
         level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+    CutoutMasks.trimCaches(evictAll)
+    PoseFaceEngine.trimCaches(evictAll)
+    Media3TranscodeFallback.trimCaches(evictAll)
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+        AgslShaderEngine.trimCaches(evictAll)
+    }
     VectorAnimationEngine.trimCaches(evictAll)
     Filament3DEngine.trimCaches(evictAll)
     ThreeJsBridgeEngine.trimCaches(evictAll)
+    RiveEngine.trimCaches(evictAll)
 }
 
 fun exportPath(name: String): String {

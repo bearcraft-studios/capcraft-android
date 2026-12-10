@@ -960,17 +960,19 @@ private fun DrawScope.drawClip(
             // a title is known by its words alone
             clipRectRounded(inner, radius) { drawLabel(clip.text.ifBlank { clip.name }.replace('\n', ' '), if (clip.kind == "text") null else textIcon, inner, measurer, dp) }
         }
-        "svg", "lottie", "model3d", "threejs" -> {
+        "svg", "lottie", "model3d", "threejs", "rive" -> {
             val fill = when (clip.kind) {
                 "svg" -> Color(0xFF0F5C66)
                 "lottie" -> Color(0xFF8C4A14)
                 "model3d" -> Color(0xFF34317A)
+                "rive" -> Color(0xFF0B615A)
                 else -> Color(0xFF135C44)
             }
             val badge = when (clip.kind) {
                 "svg" -> "SVG"
                 "lottie" -> "Lottie"
                 "model3d" -> "3D"
+                "rive" -> "Rive"
                 else -> "3D JS"
             }
             drawRoundRect(fill, inner.topLeft, inner.size, CornerRadius(radius))

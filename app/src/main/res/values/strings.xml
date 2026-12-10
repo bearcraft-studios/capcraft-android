@@ -11,4 +11,12 @@
     <string name="import_lottie">Import .JSON / .Lottie</string>
     <string name="import_glb">Import .GLB / .GLTF</string>
     <string name="scene_inspector_title">Customize</string>
+    <string name="curve_mode_arc">Arc</string>
+    <string name="curve_mode_circle">Circle</string>
+    <string name="curve_mode_wave">Wave</string>
+    <string name="tab_rive">Rive</string>
+    <string name="import_rive">Import .RIV</string>
+    <string name="try_sample">Try demo</string>
+    <string name="sample_banner_title">Sample Demo Project</string>
+    <string name="sample_banner_sub">Video, Karaoke Text, Rive &amp; Glow — Tap to edit</string>
 </resources>

@@ -63,13 +63,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.artcraftandroid.capcraft.R
 import io.github.artcraftandroid.capcraft.core.PerfLog
 import io.github.artcraftandroid.capcraft.core.ProjectSummary
+import io.github.artcraftandroid.capcraft.core.SampleProjectBuilder
 import io.github.artcraftandroid.capcraft.core.createProject
 import io.github.artcraftandroid.capcraft.core.deleteProject
 import io.github.artcraftandroid.capcraft.core.listTrash
@@ -285,12 +288,34 @@ fun HomeScreen(
         }
     }
 
+    var openingDemo by remember { mutableStateOf(false) }
+
+    fun openDemo() {
+        if (openingDemo) return
+        openingDemo = true
+        scope.launch {
+            runCatching {
+                withContext(Threads.commands) {
+                    SampleProjectBuilder.openOrCreateSampleProject()
+                }
+            }.onSuccess {
+                refresh++
+                openingDemo = false
+                edit(it.path, emptyList(), null)
+            }.onFailure {
+                openingDemo = false
+                message = it.userMessage
+            }
+        }
+    }
+
     Box(Modifier.fillMaxSize().background(Home.Background)) {
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {
                     0 -> EditTab(
                         projects = projects.orEmpty(),
+                        openingDemo = openingDemo,
                         onNewVideo = ::newVideo,
                         onCaptions = {
                             // Edit photo: a photo of the phone's, opened as the editor's picture
@@ -310,6 +335,7 @@ fun HomeScreen(
                             }
                         },
                         onOpen = { edit(it.path, emptyList(), null) },
+                        onTryDemo = ::openDemo,
                         onAllProjects = { tab = 1 },
                         onSearch = { tab = 1; searching = true },
                     )
@@ -322,6 +348,7 @@ fun HomeScreen(
                         onOpen = { edit(it.path, emptyList(), null) },
                         onMenu = { menuFor = it },
                         onCreate = ::newVideo,
+                        onTryDemo = ::openDemo,
                         trash = trash,
                         showingTrash = showingTrash,
                         onShowTrash = { showingTrash = it; managing = null },
@@ -444,9 +471,11 @@ fun HomeScreen(
 @Composable
 private fun EditTab(
     projects: List<ProjectSummary>,
+    openingDemo: Boolean,
     onNewVideo: () -> Unit,
     onCaptions: () -> Unit,
     onOpen: (ProjectSummary) -> Unit,
+    onTryDemo: () -> Unit,
     onAllProjects: () -> Unit,
     onSearch: () -> Unit,
 ) {
@@ -460,7 +489,7 @@ private fun EditTab(
                         Glyph(LucideIcons.Search, Color.White, size = 24.dp, description = "Search projects")
                     }
                 }
-                Spacer(Modifier.height(176.dp))
+                Spacer(Modifier.height(64.dp))
                 Column(Modifier.padding(horizontal = 16.dp).clickable(onClick = onNewVideo)) {
                     Text("Ready when you are", style = ink(14f, color = Color.White.copy(alpha = 0.92f)))
                     Spacer(Modifier.height(2.dp))
@@ -479,6 +508,58 @@ private fun EditTab(
                     }
                     CreateCard("Edit photo", Modifier.weight(1f), onCaptions) {
                         Glyph(LucideIcons.Image, Home.OnInk, size = 16.dp)
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Brush.horizontalGradient(listOf(Color(0xFF00B4D8), Color(0xFF7B2CBF))))
+                        .clickable(enabled = !openingDemo, onClick = onTryDemo)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .testTag("try_sample_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.White.copy(alpha = 0.22f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (openingDemo) {
+                            CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        } else {
+                            Glyph(LucideIcons.Sparkles, Color.White, size = 20.dp, description = stringResource(R.string.try_sample))
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            stringResource(R.string.sample_banner_title),
+                            style = ink(15f, FontWeight.Bold, Color.White),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            stringResource(R.string.sample_banner_sub),
+                            style = ink(12f, color = Color.White.copy(alpha = 0.9f)),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.White)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(stringResource(R.string.try_sample), style = ink(12.5f, FontWeight.SemiBold, Color(0xFF161823)))
                     }
                 }
                 Spacer(Modifier.height(16.dp))
@@ -589,6 +670,7 @@ private fun ProjectsTab(
     onOpen: (ProjectSummary) -> Unit,
     onMenu: (ProjectSummary) -> Unit,
     onCreate: () -> Unit,
+    onTryDemo: () -> Unit,
     trash: List<ProjectSummary>?,
     showingTrash: Boolean,
     onShowTrash: (Boolean) -> Unit,
@@ -699,8 +781,28 @@ private fun ProjectsTab(
                 shown == null -> Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = Palette.Accent, modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
                 }
-                shown.isEmpty() -> Box(Modifier.fillMaxWidth().padding(top = 96.dp), contentAlignment = Alignment.Center) {
+                shown.isEmpty() -> Column(
+                    Modifier.fillMaxWidth().padding(top = 80.dp, start = 24.dp, end = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
                     Text(if (searching && query.isNotBlank()) "No projects found" else "No projects yet", style = ink(14f, color = Home.Muted))
+                    if (!searching || query.isBlank()) {
+                        Spacer(Modifier.height(14.dp))
+                        Row(
+                            Modifier
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Palette.Accent)
+                                .clickable(onClick = onTryDemo)
+                                .padding(horizontal = 18.dp)
+                                .testTag("projects_try_sample_button"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Glyph(LucideIcons.Sparkles, Color.White, size = 18.dp, description = stringResource(R.string.try_sample))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.try_sample), style = ink(14f, FontWeight.SemiBold, Color.White))
+                        }
+                    }
                 }
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 88.dp)) {
                     items(shown, key = { it.path }) { p ->

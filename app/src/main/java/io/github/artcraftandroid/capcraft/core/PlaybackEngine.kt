@@ -147,6 +147,7 @@ internal object PlaybackEngine {
             val m = mediaArr.getJSONObject(i)
             mediaMap[m.optString("id")] = m
         }
+        val isolatedMap = tl.optJSONObject("extra")?.optJSONObject("capcraftIsolated")
         val clips = tl.optJSONArray("clips") ?: JSONArray()
         var maxEnd = 0.0
         val nextAudible = ArrayList<AudibleClip>()
@@ -162,8 +163,10 @@ internal object PlaybackEngine {
             if (kind != "audio" && kind != "video") continue
             val m = mediaMap[c.optString("mediaId")] ?: continue
             if (!m.optBoolean("hasAudio", false) && kind != "audio") continue
-            val path = m.optString("path")
-            if (path.isEmpty()) continue
+            val origPath = m.optString("path")
+            if (origPath.isEmpty()) continue
+            val isoPath = isolatedMap?.optString(origPath).orEmpty()
+            val path = if (isoPath.isNotEmpty() && java.io.File(isoPath).isFile) isoPath else origPath
 
             val cid = c.optString("id").ifEmpty { "clip_$i" }
             activeIds.add(cid)
@@ -483,6 +486,7 @@ internal object PlaybackEngine {
             val m = mediaArr.getJSONObject(i)
             mediaMap[m.optString("id")] = m
         }
+        val isolatedMap = tl.optJSONObject("extra")?.optJSONObject("capcraftIsolated")
         val clips = tl.optJSONArray("clips") ?: return null
         val exportClips = ArrayList<AudibleClip>()
         for (i in 0 until clips.length()) {
@@ -492,8 +496,10 @@ internal object PlaybackEngine {
             if (kind != "audio" && kind != "video") continue
             val m = mediaMap[c.optString("mediaId")] ?: continue
             if (!m.optBoolean("hasAudio", false) && kind != "audio") continue
-            val path = m.optString("path")
-            if (path.isEmpty()) continue
+            val origPath = m.optString("path")
+            if (origPath.isEmpty()) continue
+            val isoPath = isolatedMap?.optString(origPath).orEmpty()
+            val path = if (isoPath.isNotEmpty() && java.io.File(isoPath).isFile) isoPath else origPath
             val cid = c.optString("id").ifEmpty { "exp_$i" }
             val isBgBed = kind == "audio" &&
                 c.optString("trackId") != mainTrackId &&

@@ -213,6 +213,8 @@ private const val WORDS = "capcraft.word-reveal"
 private val WORD_INS = listOf(
     Anim("Typewriter", "Words") { _ -> emptyList() },
     Anim("Karaoke", "Words") { _ -> emptyList() },
+    Anim("Word Pop", "Words") { _ -> emptyList() },
+    Anim("Char Wave", "Words") { _ -> emptyList() },
 )
 private val WORD_NAMES = WORD_INS.map { it.name }.toSet()
 
@@ -371,7 +373,10 @@ fun AnimationChoices(vm: EditorViewModel, clipId: String, fixedTab: Int? = null,
             // first on the chain, before the title's glow, shadow and curve
             val next = JSONArray()
             if (words != null) {
-                val params = JSONObject().put("span", inAnim!!.seconds.toDouble()).put("karaoke", if (words == "Karaoke") 1 else 0)
+                val params = JSONObject()
+                    .put("span", inAnim!!.seconds.toDouble())
+                    .put("karaoke", if (words == "Karaoke") 1 else 0)
+                    .put("mode", words.lowercase().replace(' ', '-'))
                 next.put(JSONObject().put("id", WORDS).put("params", params))
             }
             for (i in 0 until chain.length()) chain.getJSONObject(i).let { if (it.optString("id") != WORDS) next.put(it) }

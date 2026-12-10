@@ -37,7 +37,7 @@ internal object TimelineEngine {
         val name = clip.optString("name")
         return when (k) {
             "image" -> if (name.startsWith(STICKER_PREFIX)) RowKind.TEXT else RowKind.OVERLAY
-            "video", "svg", "lottie", "model3d", "threejs" -> RowKind.OVERLAY
+            "video", "svg", "lottie", "model3d", "threejs", "rive" -> RowKind.OVERLAY
             "audio", "soundlayer" -> RowKind.AUDIO
             "text", "shape" -> RowKind.TEXT
             "layer" -> {
@@ -625,6 +625,7 @@ internal object TimelineEngine {
                 patch?.has("lottie") == true -> "Lottie"
                 patch?.has("model3d") == true -> "3D Model"
                 patch?.has("threejs") == true -> "Three.js"
+                patch?.has("rive") == true -> "Rive"
                 else -> "Adjust"
             }
         }

@@ -78,11 +78,25 @@ class MobileSession private constructor(
         TimelineEngine.buildView(doc, revision, undoStack.isNotEmpty(), redoStack.isNotEmpty())
     }
 
+    private fun bakeCutoutIfNeeded(d: JSONObject, cmd: JSONObject) {
+        if (cmd.optString("op") != "addCutoutStroke") return
+        val clipId = cmd.optString("clipId")
+        if (clipId.isEmpty()) return
+        val clips = d.optJSONObject("timeline")?.optJSONArray("clips") ?: return
+        val c = (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull { it.optString("id") == clipId } ?: return
+        val media = findMedia(d, c.optString("mediaId"))
+        CutoutMasks.bakeStrokesOnClip(projectPath, c, media)
+    }
+
     fun apply(command: String, gesture: String?): TimelineView {
         val json = runCatching { JSONObject(command) }
             .getOrElse { throw MobileException("Invalid command") }
         val label = TimelineEngine.opLabel(json)
-        return mutate(label, gesture) { d -> TimelineEngine.applyCommand(d, json) }
+        return mutate(label, gesture) { d ->
+            val res = TimelineEngine.applyCommand(d, json)
+            bakeCutoutIfNeeded(d, json)
+            res
+        }
     }
 
     fun applyBatch(commands: String): TimelineView {
@@ -93,7 +107,9 @@ class MobileSession private constructor(
         return mutate(firstLabel, null) { d ->
             var last: String? = null
             for (i in 0 until arr.length()) {
-                val res = TimelineEngine.applyCommand(d, arr.getJSONObject(i))
+                val cmd = arr.getJSONObject(i)
+                val res = TimelineEngine.applyCommand(d, cmd)
+                bakeCutoutIfNeeded(d, cmd)
                 if (res != null) last = res
             }
             last
@@ -450,6 +466,39 @@ class MobileSession private constructor(
         val clip = newClipJson(cid, tid, "threejs", "", name.ifBlank { "Three.js Scene" }, start, dur)
             .put("scale", 0.7)
             .put("threejs", cfg)
+        d.getJSONObject("timeline").getJSONArray("clips").put(clip)
+        cid
+    }
+
+    fun addRive(source: String, name: String, atUs: Long, durationUs: Long = 4_000_000L): TimelineView = mutate("Add Rive") { d ->
+        val start = seconds(atUs).coerceAtLeast(0.0)
+        val dur = seconds(durationUs).coerceAtLeast(0.1)
+        val tid = ensureTrackFor(d, RowKind.OVERLAY, false, start, dur)
+        val cid = nextId(d, "clip")
+        val cfg = if (RiveEngine.isPresetSource(source)) {
+            RiveEngine.presetDefaults(source)
+        } else {
+            val spec = RiveEngine.inspect(source)
+            val inputs = JSONObject()
+            spec.inputs.forEach { inp ->
+                when (inp.kind) {
+                    RiveInputKind.BOOLEAN -> inputs.put(inp.name, inp.boolDefault)
+                    RiveInputKind.NUMBER -> inputs.put(inp.name, inp.numberDefault.toDouble())
+                    RiveInputKind.TRIGGER -> Unit
+                }
+            }
+            JSONObject()
+                .put("source", source)
+                .put("artboard", spec.activeArtboard)
+                .put("stateMachine", spec.activeStateMachine)
+                .put("speed", 1.0)
+                .put("loop", true)
+                .put("inputs", inputs)
+                .put("triggers", JSONObject())
+        }
+        val clip = newClipJson(cid, tid, "rive", "", name.ifBlank { "Rive Motion" }, start, dur)
+            .put("scale", 0.62)
+            .put("rive", cfg)
         d.getJSONObject("timeline").getJSONArray("clips").put(clip)
         cid
     }

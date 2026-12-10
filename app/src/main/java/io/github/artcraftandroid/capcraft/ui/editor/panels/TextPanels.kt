@@ -62,9 +62,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.artcraftandroid.capcraft.R
 import io.github.artcraftandroid.capcraft.engine.Threads
 import io.github.artcraftandroid.capcraft.ui.Glyph
 import io.github.artcraftandroid.capcraft.ui.LucideIcons
@@ -1517,20 +1520,40 @@ private fun ShadowPart(vm: EditorViewModel, clipId: String, style: JSONObject, c
     )
 }
 
-/** The Curve part: straight or on an arc, then how far it bends either way. */
+/** The Curve part: straight or on an arc, circle or wave path, then how far it bends either way. */
 @Composable
 private fun CurvePart(vm: EditorViewModel, clipId: String) {
     val curve = styleParams(vm, clipId, CURVE)
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        StyleTile(curve == null, { setStyle(vm, clipId, CURVE, null) }) { Glyph(LucideIcons.CircleSlash, Palette.TextSecondary, size = 20.dp) }
-        StyleTile(curve != null, { if (curve == null) setStyle(vm, clipId, CURVE, JSONObject().put("bend", 50)) }) { ArcWord("ABCDE") }
+    val curveMode = curve?.optString("mode", "arc")?.ifBlank { "arc" }?.lowercase() ?: "arc"
+    val currentBend = curve?.optInt("bend", 50) ?: 50
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        StyleTile(
+            selected = curve == null,
+            onClick = { setStyle(vm, clipId, CURVE, null) },
+            modifier = Modifier.width(56.dp).testTag("text_curve_none"),
+        ) { Glyph(LucideIcons.CircleSlash, Palette.TextSecondary, size = 20.dp, description = "No curve") }
+        StyleTile(
+            selected = curve != null && curveMode == "arc",
+            onClick = { setStyle(vm, clipId, CURVE, JSONObject().put("bend", currentBend).put("mode", "arc")) },
+            modifier = Modifier.width(86.dp).testTag("text_curve_arc"),
+        ) { Text(stringResource(R.string.curve_mode_arc), style = Type.Small.copy(color = Palette.Text, fontWeight = FontWeight.SemiBold)) }
+        StyleTile(
+            selected = curve != null && curveMode == "circle",
+            onClick = { setStyle(vm, clipId, CURVE, JSONObject().put("bend", currentBend).put("mode", "circle")) },
+            modifier = Modifier.width(76.dp).testTag("text_curve_circle"),
+        ) { Text(stringResource(R.string.curve_mode_circle), style = Type.Small.copy(color = Palette.Text, fontWeight = FontWeight.SemiBold)) }
+        StyleTile(
+            selected = curve != null && curveMode == "wave",
+            onClick = { setStyle(vm, clipId, CURVE, JSONObject().put("bend", currentBend).put("mode", "wave")) },
+            modifier = Modifier.width(76.dp).testTag("text_curve_wave"),
+        ) { Text(stringResource(R.string.curve_mode_wave), style = Type.Small.copy(color = Palette.Text, fontWeight = FontWeight.SemiBold)) }
     }
     if (curve == null) return
     ValueSlider(
         value = curve.optDouble("bend", 50.0).toFloat(),
         range = -100f..100f,
         label = { "${it.toInt()}" },
-        onChange = { v -> setStyle(vm, clipId, CURVE, JSONObject().put("bend", v.toInt()), "text-curve") },
+        onChange = { v -> setStyle(vm, clipId, CURVE, JSONObject().put("bend", v.toInt()).put("mode", curveMode), "text-curve") },
         onDone = { vm.endGesture() },
         title = "Intensity",
     )

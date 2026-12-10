@@ -9,7 +9,9 @@ import android.speech.tts.UtteranceProgressListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -376,16 +378,61 @@ internal object MediaTools {
         bgCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.3f, "Segmenting frame")
-                Thread.sleep(150)
-                if (bgCancelled.get()) return@thread listener.onFailed("Cancelled")
+                if (!on) {
+                    listener.onProgress(0.5f, "Restoring background")
+                    CutoutMasks.clearClipCutoutFiles(session.path(), clipId)
+                    if (bgCancelled.get()) return@thread listener.onFailed("Cancelled")
+                    val v = session.mutate("Restore background") { d ->
+                        val clips = d.getJSONObject("timeline").getJSONArray("clips")
+                        for (i in 0 until clips.length()) {
+                            val c = clips.getJSONObject(i)
+                            if (c.optString("id") == clipId) {
+                                c.remove("cutout")
+                                break
+                            }
+                        }
+                        null
+                    }
+                    listener.onProgress(1f, "Done")
+                    listener.onDone(v)
+                    return@thread
+                }
+
+                listener.onProgress(0.1f, "Segmenting frame")
+                val doc = session.snapshotDoc()
+                val clips = doc.getJSONObject("timeline").getJSONArray("clips")
+                val target = (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull { it.optString("id") == clipId }
+                    ?: throw MobileException("Clip not found")
+                val media = session.findMedia(doc, target.optString("mediaId"))
+                val workingCopy = JSONObject(target.toString())
+                val generated = if (media != null && NativeRustBridge.hasCapability("vision.cutout.selfie")) {
+                    CutoutMasks.generateAutoMasks(
+                        projectPath = session.path(),
+                        clip = workingCopy,
+                        media = media,
+                        onProgress = { p -> listener.onProgress(p, "Segmenting frame") },
+                        isCancelled = { bgCancelled.get() },
+                    )
+                } else {
+                    false
+                }
+                if (bgCancelled.get()) {
+                    CutoutMasks.clearClipCutoutFiles(session.path(), clipId)
+                    return@thread listener.onFailed("Cancelled")
+                }
+                val genCutout = if (generated) workingCopy.optJSONObject("cutout") else null
                 val v = session.mutate("Remove background") { d ->
-                    val clips = d.getJSONObject("timeline").getJSONArray("clips")
-                    for (i in 0 until clips.length()) {
-                        val c = clips.getJSONObject(i)
+                    val arr = d.getJSONObject("timeline").getJSONArray("clips")
+                    for (i in 0 until arr.length()) {
+                        val c = arr.getJSONObject(i)
                         if (c.optString("id") == clipId) {
                             val cutout = c.optJSONObject("cutout") ?: JSONObject().also { c.put("cutout", it) }
-                            cutout.put("autoRemoved", on)
+                            cutout.put("autoRemoved", true)
+                            if (genCutout != null) {
+                                genCutout.optString("autoPath").takeIf { it.isNotEmpty() }?.let { cutout.put("autoPath", it) }
+                                genCutout.optString("maskPath").takeIf { it.isNotEmpty() }?.let { cutout.put("maskPath", it) }
+                                genCutout.optJSONArray("frames")?.let { cutout.put("frames", it) }
+                            }
                             break
                         }
                     }
@@ -403,16 +450,42 @@ internal object MediaTools {
         strokesCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.5f, "Refining cutout")
-                Thread.sleep(150)
+                listener.onProgress(0.15f, "Refining cutout")
+                val doc = session.snapshotDoc()
+                val clips = doc.getJSONObject("timeline").getJSONArray("clips")
+                val target = (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull { it.optString("id") == clipId }
+                    ?: throw MobileException("Clip not found")
+                val media = session.findMedia(doc, target.optString("mediaId"))
+                val workingCopy = JSONObject(target.toString())
+
+                val existingAuto = workingCopy.optJSONObject("cutout")?.optString("autoPath").orEmpty()
+                if (existingAuto.isEmpty() && media != null && NativeRustBridge.hasCapability("vision.cutout.selfie")) {
+                    CutoutMasks.generateAutoMasks(
+                        projectPath = session.path(),
+                        clip = workingCopy,
+                        media = media,
+                        onProgress = { p -> listener.onProgress((p * 0.65f).coerceIn(0.15f, 0.7f), "Segmenting frame") },
+                        isCancelled = { strokesCancelled.get() },
+                    )
+                }
                 if (strokesCancelled.get()) return@thread listener.onFailed("Cancelled")
+                listener.onProgress(0.8f, "Refining cutout")
+                CutoutMasks.bakeStrokesOnClip(session.path(), workingCopy, media)
+                if (strokesCancelled.get()) return@thread listener.onFailed("Cancelled")
+
+                val genCutout = workingCopy.optJSONObject("cutout")
                 val v = session.mutate("Smart cutout") { d ->
-                    val clips = d.getJSONObject("timeline").getJSONArray("clips")
-                    for (i in 0 until clips.length()) {
-                        val c = clips.getJSONObject(i)
+                    val arr = d.getJSONObject("timeline").getJSONArray("clips")
+                    for (i in 0 until arr.length()) {
+                        val c = arr.getJSONObject(i)
                         if (c.optString("id") == clipId) {
                             val cutout = c.optJSONObject("cutout") ?: JSONObject().also { c.put("cutout", it) }
                             cutout.put("applied", true)
+                            if (genCutout != null) {
+                                genCutout.optString("autoPath").takeIf { it.isNotEmpty() }?.let { cutout.put("autoPath", it) }
+                                genCutout.optString("maskPath").takeIf { it.isNotEmpty() }?.let { cutout.put("maskPath", it) }
+                                genCutout.optJSONArray("frames")?.let { cutout.put("frames", it) }
+                            }
                             break
                         }
                     }
@@ -427,18 +500,60 @@ internal object MediaTools {
     }
 
     fun bodyEffect(session: MobileSession, clipId: String, kind: String, listener: SpeechListener) {
+        bgCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.4f, "Applying body effect")
-                Thread.sleep(150)
-                val v = recordTimelineFlag(
-                    session,
-                    "capcraftBody",
-                    clipId,
-                    if (kind.isBlank() || kind == "none") null else JSONObject().put("kind", kind),
+                if (kind.isBlank() || kind == "none") {
+                    val v = recordTimelineFlag(session, "capcraftBody", clipId, null)
+                    listener.onProgress(1f, "Done")
+                    listener.onDone(v)
+                    return@thread
+                }
+                listener.onProgress(0.05f, "Finding the person")
+                val doc = session.snapshotDoc()
+                val clips = doc.getJSONObject("timeline").getJSONArray("clips")
+                val clipObj = (0 until clips.length()).map { clips.getJSONObject(it) }
+                    .firstOrNull { it.optString("id") == clipId }
+                    ?: throw MobileException("Clip not found")
+                val existingEntry = doc.optJSONObject("timeline")?.optJSONObject("extra")
+                    ?.optJSONObject("capcraftBody")?.optJSONObject(clipId)
+
+                // Record selection right away so background styling reacts immediately while masks bake
+                val immediatePayload = if (existingEntry != null) {
+                    JSONObject(existingEntry.toString()).put("kind", kind)
+                } else {
+                    JSONObject().put("kind", kind)
+                }
+                val initialView = recordTimelineFlag(session, "capcraftBody", clipId, immediatePayload)
+                if (bgCancelled.get()) return@thread listener.onFailed("Cancelled")
+
+                val hasMasksAlready = existingEntry != null &&
+                    (existingEntry.optString("maskPath").isNotEmpty() ||
+                        (existingEntry.optJSONArray("poseFrames")?.length() ?: 0) > 0)
+                if (hasMasksAlready) {
+                    listener.onProgress(1f, "Done")
+                    listener.onDone(initialView)
+                    return@thread
+                }
+
+                val media = session.findMedia(doc, clipObj.optString("mediaId"))
+                    ?: run {
+                        listener.onProgress(1f, "Done")
+                        listener.onDone(initialView)
+                        return@thread
+                    }
+                val analyzed = PoseFaceEngine.generateBodyAnalysis(
+                    projectPath = session.path(),
+                    clip = clipObj,
+                    media = media,
+                    onProgress = { p -> listener.onProgress(p, "Finding the person") },
+                    isCancelled = { bgCancelled.get() },
                 )
+                if (bgCancelled.get()) return@thread listener.onFailed("Cancelled")
+                val finalPayload = (analyzed ?: JSONObject()).put("kind", kind)
+                val finalView = recordTimelineFlag(session, "capcraftBody", clipId, finalPayload)
                 listener.onProgress(1f, "Done")
-                listener.onDone(v)
+                listener.onDone(finalView)
             } catch (t: Throwable) {
                 listener.onFailed(t.message ?: "Body effect failed")
             }
@@ -496,19 +611,159 @@ internal object MediaTools {
         }
     }
 
+    private fun replaceMotionKeys(
+        clip: JSONObject,
+        propsToClear: Set<String>,
+        newKeys: List<Triple<String, Double, Double>>,
+    ) {
+        val existing = clip.optJSONArray("keys")
+        val next = JSONArray()
+        if (existing != null) {
+            for (i in 0 until existing.length()) {
+                val k = existing.optJSONObject(i) ?: continue
+                if (k.optString("property").lowercase(Locale.US) !in propsToClear) {
+                    next.put(k)
+                }
+            }
+        }
+        for ((prop, at, value) in newKeys) {
+            next.put(JSONObject().put("property", prop).put("at", at).put("value", value))
+        }
+        clip.put("keys", next)
+    }
+
     fun stabilize(session: MobileSession, clipId: String, level: UInt, listener: SpeechListener) {
         stabilizeCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.5f, "Stabilizing motion")
-                Thread.sleep(180)
-                if (stabilizeCancelled.get()) return@thread listener.onFailed("Cancelled")
+                listener.onProgress(0.05f, "Stabilizing motion")
                 val doc = session.snapshotDoc()
                 val clips = doc.getJSONObject("timeline").getJSONArray("clips")
                 val c = (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull { it.optString("id") == clipId }
                     ?: throw MobileException("Clip not found")
-                val path = session.findMedia(doc, c.optString("mediaId"))?.optString("path").orEmpty()
+                val media = session.findMedia(doc, c.optString("mediaId"))
+                val path = media?.optString("path").orEmpty()
+                val kind = c.optString("kind")
                 val lvl = level.toInt()
+
+                var computedScale = if (lvl <= 0) 1.0 else 1.0 + lvl * 0.04
+                var motionKeys = emptyList<Triple<String, Double, Double>>()
+
+                if (lvl > 0 && kind == "video" && path.isNotEmpty() && NativeRustBridge.hasCapability("vision.camera.motion")) {
+                    val dur = c.optDouble("duration", 1.0).coerceAtLeast(0.05)
+                    val srcStart = c.optDouble("sourceStart", 0.0).coerceAtLeast(0.0)
+                    val speed = c.optDouble("speed", 1.0).coerceAtLeast(0.1)
+                    val maxSamples = when (AutoAdaptiveGovernor.budgets().tier) {
+                        DeviceTier.CONSTRAINED -> 10
+                        DeviceTier.BALANCED -> 16
+                        DeviceTier.HIGH -> 22
+                    }
+                    val sampleCount = (dur * 5.0).roundToInt().coerceIn(4, maxSamples)
+                    val dim = when (AutoAdaptiveGovernor.budgets().tier) {
+                        DeviceTier.CONSTRAINED -> 320
+                        DeviceTier.BALANCED -> 400
+                        DeviceTier.HIGH -> 480
+                    }
+                    val mw = (media?.optInt("width", 16) ?: 16).coerceAtLeast(1).toDouble()
+                    val mh = (media?.optInt("height", 9) ?: 9).coerceAtLeast(1).toDouble()
+                    val aspect = (mw / mh).coerceIn(0.2, 5.0)
+
+                    val rawX = DoubleArray(sampleCount)
+                    val rawY = DoubleArray(sampleCount)
+                    val rawRot = DoubleArray(sampleCount)
+                    val ats = DoubleArray(sampleCount)
+                    var prevBmp: android.graphics.Bitmap? = null
+                    var stepsOk = 0
+
+                    try {
+                        for (i in 0 until sampleCount) {
+                            if (stabilizeCancelled.get()) return@thread listener.onFailed("Cancelled")
+                            val at = i.toDouble() / (sampleCount - 1)
+                            ats[i] = at
+                            val atUs = micros((srcStart + dur * at * speed).coerceAtLeast(0.0))
+                            val curBmp = MediaProbe.decodeVideoFrame(path, atUs, dim)
+                            if (curBmp != null && prevBmp != null) {
+                                val step = NativeRustBridge.trackCameraStep(prevBmp!!, curBmp)
+                                if (step != null) {
+                                    rawX[i] = rawX[i - 1] + step.tx
+                                    rawY[i] = rawY[i - 1] + step.ty
+                                    rawRot[i] = rawRot[i - 1] + Math.toDegrees(step.rotationRadians)
+                                    stepsOk++
+                                } else {
+                                    rawX[i] = rawX[i - 1]
+                                    rawY[i] = rawY[i - 1]
+                                    rawRot[i] = rawRot[i - 1]
+                                }
+                            } else if (i > 0) {
+                                rawX[i] = rawX[i - 1]
+                                rawY[i] = rawY[i - 1]
+                                rawRot[i] = rawRot[i - 1]
+                            }
+                            if (prevBmp != null && prevBmp !== curBmp && !prevBmp!!.isRecycled) {
+                                prevBmp!!.recycle()
+                            }
+                            prevBmp = curBmp
+                            listener.onProgress(0.1f + 0.8f * ((i + 1).toFloat() / sampleCount), "Stabilizing motion")
+                        }
+                    } finally {
+                        if (prevBmp != null && !prevBmp!!.isRecycled) prevBmp!!.recycle()
+                    }
+
+                    if (stepsOk > 0) {
+                        val sigma = 0.8 + lvl * 1.1
+                        val radius = max(2, lvl * 2 + 1)
+                        val generated = ArrayList<Triple<String, Double, Double>>(sampleCount * 4)
+                        var maxDisp = 0.0
+                        var maxRotDeg = 0.0
+                        val compXs = DoubleArray(sampleCount)
+                        val compYs = DoubleArray(sampleCount)
+                        val compRots = DoubleArray(sampleCount)
+                        for (i in 0 until sampleCount) {
+                            var sx = 0.0
+                            var sy = 0.0
+                            var sr = 0.0
+                            var wSum = 0.0
+                            for (k in (i - radius)..(i + radius)) {
+                                val idx = k.coerceIn(0, sampleCount - 1)
+                                val d = (k - i).toDouble()
+                                val w = kotlin.math.exp(-(d * d) / (2.0 * sigma * sigma))
+                                sx += rawX[idx] * w
+                                sy += rawY[idx] * w
+                                sr += rawRot[idx] * w
+                                wSum += w
+                            }
+                            val invW = if (wSum > 0.0) 1.0 / wSum else 1.0
+                            val smoothX = sx * invW
+                            val smoothY = sy * invW
+                            val smoothR = sr * invW
+                            val strength = (0.55 + lvl * 0.15).coerceAtMost(1.0)
+                            val cx = (-(rawX[i] - smoothX) * strength / aspect).coerceIn(-0.14, 0.14)
+                            val cy = (-(rawY[i] - smoothY) * strength).coerceIn(-0.14, 0.14)
+                            val cr = (-(rawRot[i] - smoothR) * strength).coerceIn(-6.0, 6.0)
+                            compXs[i] = cx
+                            compYs[i] = cy
+                            compRots[i] = cr
+                            maxDisp = max(maxDisp, max(abs(cx), abs(cy)))
+                            maxRotDeg = max(maxRotDeg, abs(cr))
+                        }
+                        computedScale = max(
+                            1.0 + lvl * 0.04,
+                            1.0 + maxDisp * 2.25 + abs(sin(Math.toRadians(maxRotDeg))) * 0.65,
+                        ).coerceIn(1.02, 1.30)
+                        for (i in 0 until sampleCount) {
+                            val at = ats[i]
+                            generated.add(Triple("offsetX", at, compXs[i]))
+                            generated.add(Triple("offsetY", at, compYs[i]))
+                            generated.add(Triple("rotation", at, compRots[i]))
+                            generated.add(Triple("scale", at, computedScale))
+                        }
+                        motionKeys = generated
+                    }
+                } else {
+                    if (stabilizeCancelled.get()) return@thread listener.onFailed("Cancelled")
+                }
+
+                if (stabilizeCancelled.get()) return@thread listener.onFailed("Cancelled")
                 val v = session.mutate("Stabilize") { d ->
                     val tl = d.getJSONObject("timeline")
                     val extra = tl.optJSONObject("extra") ?: JSONObject().also { tl.put("extra", it) }
@@ -518,8 +773,13 @@ internal object MediaTools {
                     for (i in 0 until arr.length()) {
                         val item = arr.getJSONObject(i)
                         if (item.optString("id") == clipId) {
-                            val marginScale = if (lvl <= 0) 1.0 else 1.0 + lvl * 0.04
-                            item.put("scale", marginScale)
+                            item.put("scale", computedScale)
+                            if (lvl <= 0) {
+                                item.put("offsetX", 0.0).put("offsetY", 0.0).put("rotation", 0.0)
+                                replaceMotionKeys(item, setOf("offsetx", "offsety", "rotation", "scale"), emptyList())
+                            } else if (motionKeys.isNotEmpty()) {
+                                replaceMotionKeys(item, setOf("offsetx", "offsety", "rotation", "scale"), motionKeys)
+                            }
                             break
                         }
                     }
@@ -537,21 +797,92 @@ internal object MediaTools {
         blurCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.5f, "Applying motion blur")
-                Thread.sleep(150)
-                if (blurCancelled.get()) return@thread listener.onFailed("Cancelled")
+                listener.onProgress(0.08f, "Estimating motion vectors")
                 val doc = session.snapshotDoc()
                 val clips = doc.getJSONObject("timeline").getJSONArray("clips")
                 val c = (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull { it.optString("id") == clipId }
                     ?: throw MobileException("Clip not found")
-                val path = session.findMedia(doc, c.optString("mediaId"))?.optString("path").orEmpty()
+                val media = session.findMedia(doc, c.optString("mediaId"))
+                val path = media?.optString("path").orEmpty()
                 val off = blur == 0u && blend == 0u
-                val v = recordTimelineFlag(
-                    session,
-                    "capcraftBlurred",
-                    path,
-                    if (off) null else JSONObject().put("blur", blur.toInt()).put("blend", blend.toInt()).put("direction", direction.toInt()).put("times", times.toInt()),
-                )
+                if (off) {
+                    val v = recordTimelineFlag(session, "capcraftBlurred", path, null)
+                    listener.onProgress(1f, "Done")
+                    listener.onDone(v)
+                    return@thread
+                }
+
+                val dur = c.optDouble("duration", 1.0).coerceAtLeast(0.05)
+                val srcStart = c.optDouble("sourceStart", 0.0).coerceAtLeast(0.0)
+                val speed = c.optDouble("speed", 1.0).coerceAtLeast(0.1)
+                val sampleCount = when (AutoAdaptiveGovernor.budgets().tier) {
+                    DeviceTier.CONSTRAINED -> 5
+                    DeviceTier.BALANCED -> 7
+                    DeviceTier.HIGH -> 10
+                }
+                val dim = when (AutoAdaptiveGovernor.budgets().tier) {
+                    DeviceTier.CONSTRAINED -> 224
+                    DeviceTier.BALANCED -> 288
+                    DeviceTier.HIGH -> 320
+                }
+                val samplesArr = JSONArray()
+                var sumDx = 0.0
+                var sumDy = 0.0
+                var stepCount = 0
+                if (c.optString("kind") == "video" && path.isNotEmpty()) {
+                    var prevBmp: android.graphics.Bitmap? = null
+                    try {
+                        for (i in 0 until sampleCount) {
+                            if (blurCancelled.get()) return@thread listener.onFailed("Cancelled")
+                            val at = i.toDouble() / (sampleCount - 1)
+                            val atUs = micros((srcStart + dur * at * speed).coerceAtLeast(0.0))
+                            val curBmp = MediaProbe.decodeVideoFrame(path, atUs, dim)
+                            if (curBmp != null && prevBmp != null) {
+                                val rustStep = NativeRustBridge.trackCameraStep(prevBmp!!, curBmp)
+                                val (dx, dy) = if (rustStep != null && rustStep.moved) {
+                                    rustStep.tx to rustStep.ty
+                                } else {
+                                    PoseFaceEngine.estimateBlockMotion(prevBmp!!, curBmp)
+                                }
+                                sumDx += dx
+                                sumDy += dy
+                                stepCount++
+                                val (ang, mag) = PoseFaceEngine.angleAndMagnitude(dx, dy)
+                                samplesArr.put(
+                                    JSONObject()
+                                        .put("at", dur * at)
+                                        .put("angleDeg", ang)
+                                        .put("mag", (mag * 18.0).coerceIn(0.15, 2.5)),
+                                )
+                            }
+                            if (prevBmp != null && prevBmp !== curBmp && !prevBmp!!.isRecycled) {
+                                prevBmp!!.recycle()
+                            }
+                            prevBmp = curBmp
+                            listener.onProgress(0.12f + 0.8f * ((i + 1).toFloat() / sampleCount), "Estimating motion vectors")
+                        }
+                    } finally {
+                        if (prevBmp != null && !prevBmp!!.isRecycled) prevBmp!!.recycle()
+                    }
+                }
+                if (blurCancelled.get()) return@thread listener.onFailed("Cancelled")
+
+                val avgDx = if (stepCount > 0) sumDx / stepCount else 0.015
+                val avgDy = if (stepCount > 0) sumDy / stepCount else 0.0
+                val (meanAngle, rawMag) = PoseFaceEngine.angleAndMagnitude(avgDx, avgDy)
+                val effAngle = if (rawMag > 0.002) meanAngle else 0.0
+                val effMag = if (rawMag > 0.002) (rawMag * 20.0).coerceIn(0.35, 2.2) else 0.85
+
+                val payload = JSONObject()
+                    .put("blur", blur.toInt())
+                    .put("blend", blend.toInt())
+                    .put("direction", direction.toInt())
+                    .put("times", times.toInt())
+                    .put("angleDeg", effAngle)
+                    .put("magnitude", effMag)
+                if (samplesArr.length() > 0) payload.put("samples", samplesArr)
+
+                val v = recordTimelineFlag(session, "capcraftBlurred", path, payload)
                 listener.onProgress(1f, "Done")
                 listener.onDone(v)
             } catch (t: Throwable) {
@@ -564,15 +895,57 @@ internal object MediaTools {
         deflickerCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.5f, "Removing flicker")
-                Thread.sleep(150)
-                if (deflickerCancelled.get()) return@thread listener.onFailed("Cancelled")
+                listener.onProgress(0.08f, "Measuring frame exposure")
                 val doc = session.snapshotDoc()
                 val clips = doc.getJSONObject("timeline").getJSONArray("clips")
                 val c = (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull { it.optString("id") == clipId }
                     ?: throw MobileException("Clip not found")
                 val path = session.findMedia(doc, c.optString("mediaId"))?.optString("path").orEmpty()
-                val v = recordTimelineFlag(session, "capcraftDeflickered", path, if (on) true else null)
+                if (!on) {
+                    val v = recordTimelineFlag(session, "capcraftDeflickered", path, null)
+                    listener.onProgress(1f, "Done")
+                    listener.onDone(v)
+                    return@thread
+                }
+
+                val dur = c.optDouble("duration", 1.0).coerceAtLeast(0.05)
+                val srcStart = c.optDouble("sourceStart", 0.0).coerceAtLeast(0.0)
+                val speed = c.optDouble("speed", 1.0).coerceAtLeast(0.1)
+                val sampleCount = when (AutoAdaptiveGovernor.budgets().tier) {
+                    DeviceTier.CONSTRAINED -> 8
+                    DeviceTier.BALANCED -> 12
+                    DeviceTier.HIGH -> 18
+                }
+                val ats = ArrayList<Double>(sampleCount)
+                val lumas = ArrayList<Double>(sampleCount)
+                if (c.optString("kind") == "video" && path.isNotEmpty()) {
+                    for (i in 0 until sampleCount) {
+                        if (deflickerCancelled.get()) return@thread listener.onFailed("Cancelled")
+                        val localSec = dur * (i.toDouble() / (sampleCount - 1))
+                        val atUs = micros((srcStart + localSec * speed).coerceAtLeast(0.0))
+                        val bmp = MediaProbe.decodeVideoFrame(path, atUs, 160)
+                        if (bmp != null) {
+                            ats.add(localSec)
+                            lumas.add(PoseFaceEngine.measureMeanLuma(bmp))
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                        listener.onProgress(0.12f + 0.8f * ((i + 1).toFloat() / sampleCount), "Removing flicker")
+                    }
+                }
+                if (deflickerCancelled.get()) return@thread listener.onFailed("Cancelled")
+
+                val gains = PoseFaceEngine.computeDeflickerGains(lumas.toDoubleArray())
+                val samplesArr = JSONArray()
+                for (i in gains.indices) {
+                    samplesArr.put(
+                        JSONObject()
+                            .put("at", ats[i])
+                            .put("gain", gains[i]),
+                    )
+                }
+                val payload = JSONObject().put("enabled", true)
+                if (samplesArr.length() > 0) payload.put("samples", samplesArr)
+                val v = recordTimelineFlag(session, "capcraftDeflickered", path, payload)
                 listener.onProgress(1f, "Done")
                 listener.onDone(v)
             } catch (t: Throwable) {
@@ -585,15 +958,58 @@ internal object MediaTools {
         slowmoCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.5f, "Smoothing slow-mo frames")
-                Thread.sleep(150)
-                if (slowmoCancelled.get()) return@thread listener.onFailed("Cancelled")
+                listener.onProgress(0.08f, "Analyzing slow-mo frames")
                 val doc = session.snapshotDoc()
                 val clips = doc.getJSONObject("timeline").getJSONArray("clips")
                 val c = (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull { it.optString("id") == clipId }
                     ?: throw MobileException("Clip not found")
                 val path = session.findMedia(doc, c.optString("mediaId"))?.optString("path").orEmpty()
-                val v = recordTimelineFlag(session, "capcraftSmoothed", path, if (on) true else null)
+                if (!on) {
+                    val v = recordTimelineFlag(session, "capcraftSmoothed", path, null)
+                    listener.onProgress(1f, "Done")
+                    listener.onDone(v)
+                    return@thread
+                }
+
+                val dur = c.optDouble("duration", 1.0).coerceAtLeast(0.05)
+                val srcStart = c.optDouble("sourceStart", 0.0).coerceAtLeast(0.0)
+                val speed = c.optDouble("speed", 1.0).coerceAtLeast(0.1)
+                val sampleCount = when (AutoAdaptiveGovernor.budgets().tier) {
+                    DeviceTier.CONSTRAINED -> 5
+                    DeviceTier.BALANCED -> 7
+                    DeviceTier.HIGH -> 9
+                }
+                var sumMotion = 0.0
+                var pairs = 0
+                if (c.optString("kind") == "video" && path.isNotEmpty()) {
+                    var prevBmp: android.graphics.Bitmap? = null
+                    try {
+                        for (i in 0 until sampleCount) {
+                            if (slowmoCancelled.get()) return@thread listener.onFailed("Cancelled")
+                            val localSec = dur * (i.toDouble() / (sampleCount - 1))
+                            val atUs = micros((srcStart + localSec * speed).coerceAtLeast(0.0))
+                            val curBmp = MediaProbe.decodeVideoFrame(path, atUs, 200)
+                            if (curBmp != null && prevBmp != null) {
+                                val (dx, dy) = PoseFaceEngine.estimateBlockMotion(prevBmp!!, curBmp)
+                                sumMotion += kotlin.math.hypot(dx, dy)
+                                pairs++
+                            }
+                            if (prevBmp != null && prevBmp !== curBmp && !prevBmp!!.isRecycled) prevBmp!!.recycle()
+                            prevBmp = curBmp
+                            listener.onProgress(0.15f + 0.78f * ((i + 1).toFloat() / sampleCount), "Smoothing slow-mo frames")
+                        }
+                    } finally {
+                        if (prevBmp != null && !prevBmp!!.isRecycled) prevBmp!!.recycle()
+                    }
+                }
+                if (slowmoCancelled.get()) return@thread listener.onFailed("Cancelled")
+
+                val avgMotion = if (pairs > 0) sumMotion / pairs else 0.02
+                val payload = JSONObject()
+                    .put("enabled", true)
+                    .put("avgMotion", avgMotion)
+                    .put("stepUs", 33_333L)
+                val v = recordTimelineFlag(session, "capcraftSmoothed", path, payload)
                 listener.onProgress(1f, "Done")
                 listener.onDone(v)
             } catch (t: Throwable) {
@@ -639,21 +1055,82 @@ internal object MediaTools {
         isolateCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.5f, "Isolating vocals")
-                Thread.sleep(150)
-                if (isolateCancelled.get()) return@thread listener.onFailed("Cancelled")
+                listener.onProgress(0.05f, "work")
                 val doc = session.snapshotDoc()
                 val clips = doc.getJSONObject("timeline").getJSONArray("clips")
                 val c = (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull { it.optString("id") == clipId }
                     ?: throw MobileException("Clip not found")
-                val path = session.findMedia(doc, c.optString("mediaId"))?.optString("path").orEmpty()
+                val media = session.findMedia(doc, c.optString("mediaId"))
+                val path = media?.optString("path").orEmpty()
+                if (!on) {
+                    val v = recordTimelineFlag(
+                        session,
+                        "capcraftIsolated",
+                        path,
+                        null,
+                        clipPatchId = clipId,
+                        filterAddId = null,
+                        filterRemoveId = "concat.enhance-voice",
+                    )
+                    listener.onProgress(1f, "Done")
+                    listener.onDone(v)
+                    return@thread
+                }
+
+                var storedValue: Any = true
+                if (path.isNotEmpty() && NativeRustBridge.hasCapability("speech.gtcrn.voice-denoise-wav")) {
+                    val modelFile = SpeechModels.ensureGtcrnModel(isolateCancelled) { frac, stage ->
+                        listener.onProgress(frac.coerceIn(0f, 0.99f), stage)
+                    }
+                    if (isolateCancelled.get()) return@thread listener.onFailed("Cancelled")
+                    listener.onProgress(0.1f, "work")
+
+                    val outDir = File(session.path(), "media").apply { mkdirs() }
+                    val outFile = File(outDir, "isolated-${seq.getAndIncrement()}.wav")
+                    val durSec = media?.optDouble("duration", 0.0)?.takeIf { it > 0.0 }
+                        ?: ((runCatching { MediaProbe.probe(path).durationUs }.getOrDefault(0L)) / 1_000_000.0)
+                    val chunkSec = if (AutoAdaptiveGovernor.budgets().tier == DeviceTier.CONSTRAINED) 600.0 else 1200.0
+                    val totalSpan = durSec.coerceAtLeast(1.0)
+                    val steps = max(1, kotlin.math.ceil(totalSpan / chunkSec).toInt())
+
+                    var ok = false
+                    if (steps == 1 && durSec <= chunkSec) {
+                        val (pcm, sr) = MediaProbe.decodeMonoPcmRange(path, targetRate = 16000, startSeconds = 0.0, maxSeconds = max(chunkSec, durSec + 2.0))
+                        if (isolateCancelled.get()) return@thread listener.onFailed("Cancelled")
+                        if (pcm.isNotEmpty()) {
+                            listener.onProgress(0.55f, "work")
+                            ok = NativeRustBridge.denoisePcm(pcm, sr, modelFile.absolutePath, outFile.absolutePath)
+                        }
+                    } else {
+                        ok = denoiseMediaChunked(
+                            path = path,
+                            totalSeconds = totalSpan,
+                            chunkSeconds = chunkSec,
+                            gtcrnModel = modelFile,
+                            outFile = outFile,
+                            tempDir = outDir,
+                            onProgress = { f -> listener.onProgress(0.15f + f * 0.8f, "work") },
+                        )
+                    }
+
+                    if (isolateCancelled.get()) {
+                        outFile.delete()
+                        return@thread listener.onFailed("Cancelled")
+                    }
+                    if (ok && outFile.isFile && outFile.length() > 44L) {
+                        storedValue = outFile.absolutePath
+                    } else {
+                        outFile.delete()
+                    }
+                }
+
                 val v = recordTimelineFlag(
                     session,
                     "capcraftIsolated",
                     path,
-                    if (on) true else null,
+                    storedValue,
                     clipPatchId = clipId,
-                    filterAddId = if (on) "concat.enhance-voice" else null,
+                    filterAddId = "concat.enhance-voice",
                     filterRemoveId = "concat.enhance-voice",
                 )
                 listener.onProgress(1f, "Done")
@@ -664,26 +1141,192 @@ internal object MediaTools {
         }
     }
 
+    private fun denoiseMediaChunked(
+        path: String,
+        totalSeconds: Double,
+        chunkSeconds: Double,
+        gtcrnModel: File,
+        outFile: File,
+        tempDir: File,
+        onProgress: (Float) -> Unit,
+    ): Boolean {
+        val partWav = File(tempDir, "iso-part-${seq.getAndIncrement()}.wav")
+        var totalDataBytes = 0L
+        var sampleRate = 16000
+        var offset = 0.0
+        var wroteHeader = false
+        var fos: FileOutputStream? = null
+        try {
+            while (offset < totalSeconds + 0.05) {
+                if (isolateCancelled.get()) return false
+                val (pcm, sr) = MediaProbe.decodeMonoPcmRange(path, targetRate = 16000, startSeconds = offset, maxSeconds = chunkSeconds)
+                if (pcm.isEmpty()) break
+                partWav.delete()
+                if (!NativeRustBridge.denoisePcm(pcm, sr, gtcrnModel.absolutePath, partWav.absolutePath)) {
+                    return false
+                }
+                val chunkInfo = readWavPcmInfo(partWav) ?: return false
+                if (!wroteHeader) {
+                    sampleRate = chunkInfo.first
+                    fos = FileOutputStream(outFile)
+                    writeEmptyWavHeader(fos, sampleRate)
+                    wroteHeader = true
+                }
+                appendWavDataBytes(partWav, chunkInfo.second, chunkInfo.third, fos!!)
+                totalDataBytes += chunkInfo.third
+                offset += pcm.size.toDouble() / sr
+                onProgress((offset / totalSeconds).toFloat().coerceIn(0f, 1f))
+                if (pcm.size < (chunkSeconds * sr * 0.92).toInt()) break
+            }
+            fos?.close()
+            fos = null
+            if (!wroteHeader || totalDataBytes <= 0L) {
+                outFile.delete()
+                return false
+            }
+            patchWavSizes(outFile, totalDataBytes)
+            return true
+        } finally {
+            runCatching { fos?.close() }
+            partWav.delete()
+        }
+    }
+
+    private fun trackPointInVideo(
+        doc: JSONObject,
+        session: MobileSession,
+        refClip: JSONObject,
+        startTimelineSec: Double,
+        spanDurSec: Double,
+        initX: Double,
+        initY: Double,
+        onProgress: (Float) -> Unit,
+        isCancelled: () -> Boolean,
+    ): List<Triple<Double, Double, Double>>? {
+        if (!NativeRustBridge.hasCapability("vision.camera.motion")) return null
+        val refMedia = session.findMedia(doc, refClip.optString("mediaId")) ?: return null
+        if (refMedia.optString("kind") != "video") return null
+        val path = refMedia.optString("path").ifEmpty { return null }
+
+        val clipStart = refClip.optDouble("start", 0.0)
+        val clipSrcStart = refClip.optDouble("sourceStart", 0.0)
+        val clipSpeed = refClip.optDouble("speed", 1.0).coerceAtLeast(0.1)
+        val maxSamples = when (AutoAdaptiveGovernor.budgets().tier) {
+            DeviceTier.CONSTRAINED -> 10
+            DeviceTier.BALANCED -> 16
+            DeviceTier.HIGH -> 20
+        }
+        val sampleCount = (spanDurSec * 4.0).roundToInt().coerceIn(4, maxSamples)
+        val dim = when (AutoAdaptiveGovernor.budgets().tier) {
+            DeviceTier.CONSTRAINED -> 320
+            DeviceTier.BALANCED -> 400
+            DeviceTier.HIGH -> 480
+        }
+        val mw = refMedia.optInt("width", 16).coerceAtLeast(1).toDouble()
+        val mh = refMedia.optInt("height", 9).coerceAtLeast(1).toDouble()
+        val aspect = (mw / mh).coerceIn(0.2, 5.0)
+
+        var px = initX.coerceIn(0.05, 0.95)
+        var py = initY.coerceIn(0.05, 0.95)
+        val result = ArrayList<Triple<Double, Double, Double>>(sampleCount)
+        var prevBmp: android.graphics.Bitmap? = null
+
+        try {
+            for (i in 0 until sampleCount) {
+                if (isCancelled()) return null
+                val at = i.toDouble() / (sampleCount - 1)
+                val tlSec = startTimelineSec + spanDurSec * at
+                val localInRef = (tlSec - clipStart).coerceAtLeast(0.0)
+                val atUs = micros((clipSrcStart + localInRef * clipSpeed).coerceAtLeast(0.0))
+                val curBmp = MediaProbe.decodeVideoFrame(path, atUs, dim)
+                if (curBmp != null && prevBmp != null) {
+                    val step = NativeRustBridge.trackCameraStep(prevBmp!!, curBmp)
+                    if (step != null && step.moved) {
+                        val ux = (px - 0.5) * aspect
+                        val uy = py - 0.5
+                        val uxNext = step.a * ux - step.b * uy + step.tx
+                        val uyNext = step.b * ux + step.a * uy + step.ty
+                        px = (uxNext / aspect + 0.5).coerceIn(0.05, 0.95)
+                        py = (uyNext + 0.5).coerceIn(0.05, 0.95)
+                    }
+                }
+                if (prevBmp != null && prevBmp !== curBmp && !prevBmp!!.isRecycled) {
+                    prevBmp!!.recycle()
+                }
+                prevBmp = curBmp
+                result.add(Triple(at, px, py))
+                onProgress(0.1f + 0.85f * ((i + 1).toFloat() / sampleCount))
+            }
+        } finally {
+            if (prevBmp != null && !prevBmp!!.isRecycled) prevBmp!!.recycle()
+        }
+        return if (result.size >= 2) result else null
+    }
+
     fun track(session: MobileSession, followerId: String, x: Double, y: Double, listener: TrackListener) {
         trackingCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.4f)
-                Thread.sleep(150)
+                listener.onProgress(0.05f)
+                val doc = session.snapshotDoc()
+                val tl = doc.getJSONObject("timeline")
+                val tracks = tl.getJSONArray("tracks")
+                val mainTrackId = if (tracks.length() > 0) tracks.getJSONObject(0).optString("id") else ""
+                val clips = tl.getJSONArray("clips")
+                val follower = (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull { it.optString("id") == followerId }
+                    ?: throw MobileException("Clip not found")
+                val fStart = follower.optDouble("start", 0.0)
+                val fDur = follower.optDouble("duration", 1.0).coerceAtLeast(0.05)
+
+                // Track the underlying main-track video (or the clip itself if it is a video)
+                val refClip = (0 until clips.length()).map { clips.getJSONObject(it) }
+                    .firstOrNull { item ->
+                        item.optString("id") != followerId &&
+                            item.optString("trackId") == mainTrackId &&
+                            item.optString("kind") == "video" &&
+                            item.optDouble("start", 0.0) < fStart + fDur &&
+                            item.optDouble("start", 0.0) + item.optDouble("duration", 0.0) > fStart
+                    }
+                    ?: (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull {
+                        it.optString("id") != followerId && it.optString("kind") == "video"
+                    }
+                    ?: follower
+
+                val pathPoints = trackPointInVideo(
+                    doc = doc,
+                    session = session,
+                    refClip = refClip,
+                    startTimelineSec = fStart,
+                    spanDurSec = fDur,
+                    initX = x,
+                    initY = y,
+                    onProgress = { p -> listener.onProgress(p) },
+                    isCancelled = { trackingCancelled.get() },
+                )
                 if (trackingCancelled.get()) return@thread listener.onFailed("Tracking cancelled")
-                val dx = (x - 0.5).coerceIn(-0.4, 0.4)
-                val dy = (y - 0.5).coerceIn(-0.4, 0.4)
+
+                val dx0 = (x - 0.5).coerceIn(-0.45, 0.45)
+                val dy0 = (y - 0.5).coerceIn(-0.45, 0.45)
+                val motionKeys = if (pathPoints != null) {
+                    pathPoints.flatMap { (at, px, py) ->
+                        listOf(
+                            Triple("offsetX", at, (px - 0.5).coerceIn(-0.45, 0.45)),
+                            Triple("offsetY", at, (py - 0.5).coerceIn(-0.45, 0.45)),
+                        )
+                    }
+                } else {
+                    listOf(0.0, 0.5, 1.0).flatMap { at ->
+                        listOf(Triple("offsetX", at, dx0), Triple("offsetY", at, dy0))
+                    }
+                }
+
                 val v = session.mutate("Track object") { d ->
-                    val clips = d.getJSONObject("timeline").getJSONArray("clips")
-                    for (i in 0 until clips.length()) {
-                        val c = clips.getJSONObject(i)
+                    val arr = d.getJSONObject("timeline").getJSONArray("clips")
+                    for (i in 0 until arr.length()) {
+                        val c = arr.getJSONObject(i)
                         if (c.optString("id") == followerId) {
-                            val keys = JSONArray()
-                            listOf(0.0, 0.5, 1.0).forEach { at ->
-                                keys.put(JSONObject().put("property", "offsetX").put("at", at).put("value", dx))
-                                keys.put(JSONObject().put("property", "offsetY").put("at", at).put("value", dy))
-                            }
-                            c.put("offsetX", dx).put("offsetY", dy).put("keys", keys)
+                            c.put("offsetX", dx0).put("offsetY", dy0)
+                            replaceMotionKeys(c, setOf("offsetx", "offsety"), motionKeys)
                             break
                         }
                     }
@@ -701,24 +1344,52 @@ internal object MediaTools {
         trackingCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.4f)
-                Thread.sleep(150)
+                listener.onProgress(0.05f)
+                val doc = session.snapshotDoc()
+                val clips = doc.getJSONObject("timeline").getJSONArray("clips")
+                val target = (0 until clips.length()).map { clips.getJSONObject(it) }.firstOrNull { it.optString("id") == clipId }
+                    ?: throw MobileException("Clip not found")
+                val cStart = target.optDouble("start", 0.0)
+                val cDur = target.optDouble("duration", 1.0).coerceAtLeast(0.05)
+
+                val pathPoints = trackPointInVideo(
+                    doc = doc,
+                    session = session,
+                    refClip = target,
+                    startTimelineSec = cStart,
+                    spanDurSec = cDur,
+                    initX = x,
+                    initY = y,
+                    onProgress = { p -> listener.onProgress(p) },
+                    isCancelled = { trackingCancelled.get() },
+                )
                 if (trackingCancelled.get()) return@thread listener.onFailed("Tracking cancelled")
+
                 val z = zoom.coerceIn(1.0, 3.0)
-                val ox = ((0.5 - x) * (z - 1.0)).coerceIn(-0.5, 0.5)
-                val oy = ((0.5 - y) * (z - 1.0)).coerceIn(-0.5, 0.5)
+                val panFactor = max(0.25, z - 1.0)
+                val ox0 = ((0.5 - x) * panFactor).coerceIn(-0.5, 0.5)
+                val oy0 = ((0.5 - y) * panFactor).coerceIn(-0.5, 0.5)
+                val motionKeys = if (pathPoints != null) {
+                    pathPoints.flatMap { (at, px, py) ->
+                        listOf(
+                            Triple("scale", at, z),
+                            Triple("offsetX", at, ((0.5 - px) * panFactor).coerceIn(-0.5, 0.5)),
+                            Triple("offsetY", at, ((0.5 - py) * panFactor).coerceIn(-0.5, 0.5)),
+                        )
+                    }
+                } else {
+                    listOf(0.0, 1.0).flatMap { at ->
+                        listOf(Triple("scale", at, z), Triple("offsetX", at, ox0), Triple("offsetY", at, oy0))
+                    }
+                }
+
                 val v = session.mutate("Camera tracking") { d ->
-                    val clips = d.getJSONObject("timeline").getJSONArray("clips")
-                    for (i in 0 until clips.length()) {
-                        val c = clips.getJSONObject(i)
+                    val arr = d.getJSONObject("timeline").getJSONArray("clips")
+                    for (i in 0 until arr.length()) {
+                        val c = arr.getJSONObject(i)
                         if (c.optString("id") == clipId) {
-                            val keys = JSONArray()
-                            listOf(0.0, 1.0).forEach { at ->
-                                keys.put(JSONObject().put("property", "scale").put("at", at).put("value", z))
-                                keys.put(JSONObject().put("property", "offsetX").put("at", at).put("value", ox))
-                                keys.put(JSONObject().put("property", "offsetY").put("at", at).put("value", oy))
-                            }
-                            c.put("scale", z).put("offsetX", ox).put("offsetY", oy).put("keys", keys)
+                            c.put("scale", z).put("offsetX", ox0).put("offsetY", oy0)
+                            replaceMotionKeys(c, setOf("scale", "offsetx", "offsety"), motionKeys)
                             break
                         }
                     }
@@ -732,26 +1403,136 @@ internal object MediaTools {
         }
     }
 
-    fun captionModels(): List<SpeechModel> = listOf(
-        SpeechModel("device-speech", "On-Device Audio Segmented", "whisper", 0uL, true),
-    )
+    fun captionModels(): List<SpeechModel> = SpeechModels.captionModels()
 
-    fun voiceModels(): List<SpeechModel> = listOf(
-        SpeechModel("android-tts", "Android System Voice", "kokoro", 0uL, true),
-    )
+    fun voiceModels(): List<SpeechModel> = SpeechModels.voiceModels()
 
-    fun voices(): List<Voice> = listOf(
-        Voice(0, "Default Voice", "kokoro"),
-        Voice(1, "Bright", "kokoro"),
-        Voice(2, "Deep", "kokoro"),
-        Voice(3, "Warm", "kokoro"),
-    )
+    fun voices(): List<Voice> = SpeechModels.voices()
 
     fun downloadSpeechModel(id: String, family: String, listener: SpeechListener) {
+        speechCancelled.set(false)
         thread(start = true) {
-            listener.onProgress(1f, "Ready")
-            listener.onDone(null)
+            try {
+                SpeechModels.downloadModel(id, family, speechCancelled) { frac, stage ->
+                    listener.onProgress(frac, stage)
+                }
+                listener.onDone(null)
+            } catch (t: Throwable) {
+                listener.onFailed(t.message ?: "Download failed")
+            }
         }
+    }
+
+    private fun extractWhisperSegments(
+        doc: JSONObject,
+        modelId: String,
+        isolateLyricsVocals: Boolean,
+        onProgress: (Float, String) -> Unit,
+    ): List<TranscriptLine>? {
+        if (!NativeRustBridge.hasCapability("speech.whisper.offline-captions")) return null
+        val whisperModel = SpeechModels.resolveWhisperModel(modelId) ?: return null
+
+        val tl = doc.getJSONObject("timeline")
+        val clips = tl.getJSONArray("clips")
+        val mediaArr = doc.optJSONArray("media") ?: JSONArray()
+        val mediaMap = HashMap<String, JSONObject>()
+        for (i in 0 until mediaArr.length()) {
+            val m = mediaArr.getJSONObject(i)
+            mediaMap[m.optString("id")] = m
+        }
+        val isolatedMap = tl.optJSONObject("extra")?.optJSONObject("capcraftIsolated")
+
+        val audioClips = ArrayList<Pair<JSONObject, String>>()
+        for (i in 0 until clips.length()) {
+            val c = clips.getJSONObject(i)
+            val kind = c.optString("kind")
+            if (kind != "video" && kind != "audio") continue
+            val m = mediaMap[c.optString("mediaId")] ?: continue
+            if (!m.optBoolean("hasAudio", false) && kind != "audio") continue
+            val origPath = m.optString("path")
+            if (origPath.isEmpty()) continue
+            val isoPath = isolatedMap?.optString(origPath).orEmpty()
+            val effectivePath = if (isoPath.isNotEmpty() && File(isoPath).isFile) isoPath else origPath
+            audioClips.add(c to effectivePath)
+        }
+        audioClips.sortBy { it.first.optDouble("start", 0.0) }
+        if (audioClips.isEmpty()) return emptyList()
+
+        val gtcrnModel = if (isolateLyricsVocals && NativeRustBridge.hasCapability("speech.gtcrn.voice-denoise-wav")) {
+            SpeechModels.resolveGtcrnModel() ?: runCatching {
+                SpeechModels.ensureGtcrnModel(speechCancelled) { frac, stage ->
+                    onProgress((frac * 0.2f).coerceIn(0f, 0.2f), stage)
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+        if (speechCancelled.get()) throw MobileException("Cancelled")
+
+        val lines = ArrayList<TranscriptLine>()
+        var whisperRan = false
+        val rate = 16000
+        val chunkSpanSec = if (AutoAdaptiveGovernor.budgets().tier == DeviceTier.CONSTRAINED) 600.0 else 1500.0
+
+        audioClips.forEachIndexed { clipIdx, (c, path) ->
+            if (speechCancelled.get()) throw MobileException("Cancelled")
+            val cStart = c.optDouble("start", 0.0)
+            val cDur = c.optDouble("duration", 0.0).coerceAtLeast(0.0)
+            val srcStart = c.optDouble("sourceStart", 0.0).coerceAtLeast(0.0)
+            val speed = c.optDouble("speed", 1.0).coerceIn(0.1, 10.0)
+            val neededSrcDur = (cDur * speed).coerceAtLeast(0.1)
+            val alreadyIsolated = isolatedMap?.optString(path)?.isNotEmpty() == true || path.endsWith(".wav") && File(path).name.startsWith("isolated-")
+
+            var localSrcOffset = 0.0
+            while (localSrcOffset < neededSrcDur - 0.02) {
+                if (speechCancelled.get()) throw MobileException("Cancelled")
+                val sliceDur = min(chunkSpanSec, neededSrcDur - localSrcOffset).coerceAtLeast(0.1)
+                val baseProgress = clipIdx.toFloat() / audioClips.size
+                onProgress((0.15f + baseProgress * 0.75f).coerceIn(0.05f, 0.9f), "read")
+
+                val (rawPcm, sr) = MediaProbe.decodeMonoPcmRange(
+                    path = path,
+                    targetRate = rate,
+                    startSeconds = srcStart + localSrcOffset,
+                    maxSeconds = sliceDur,
+                )
+                if (rawPcm.isEmpty()) break
+
+                var pcmForWhisper = rawPcm
+                if (gtcrnModel != null && !alreadyIsolated) {
+                    onProgress((0.2f + baseProgress * 0.75f).coerceIn(0.05f, 0.92f), "work")
+                    val tmpWav = File.createTempFile("capcraft-lyrics-", ".wav", EngineEnv.modelsDir.apply { mkdirs() })
+                    try {
+                        if (NativeRustBridge.denoisePcm(rawPcm, sr, gtcrnModel.absolutePath, tmpWav.absolutePath)) {
+                            readWavAsMono16kFloat(tmpWav)?.let { clean ->
+                                if (clean.isNotEmpty()) pcmForWhisper = clean
+                            }
+                        }
+                    } finally {
+                        tmpWav.delete()
+                    }
+                }
+                if (speechCancelled.get()) throw MobileException("Cancelled")
+
+                onProgress((0.25f + baseProgress * 0.75f).coerceIn(0.1f, 0.95f), if (whisperRan) "recognize" else "load")
+                val segs = NativeRustBridge.whisperTranscribe(pcmForWhisper, whisperModel.absolutePath)
+                if (segs != null) {
+                    whisperRan = true
+                    for ((segStart, segEnd, text) in segs) {
+                        val tlStartSec = cStart + ((localSrcOffset + segStart) / speed).coerceIn(0.0, cDur)
+                        val tlEndSec = cStart + ((localSrcOffset + segEnd) / speed).coerceIn(0.0, cDur)
+                        val sUs = micros(tlStartSec)
+                        val eUs = micros(tlEndSec)
+                        if (eUs > sUs + 40_000L && text.isNotBlank()) {
+                            lines.add(TranscriptLine(sUs, eUs, text))
+                        }
+                    }
+                }
+                localSrcOffset += sliceDur
+            }
+        }
+
+        return if (whisperRan) lines.sortedBy { it.startUs } else null
     }
 
     private fun extractActiveSpeechSegments(doc: JSONObject): List<TranscriptLine> {
@@ -812,9 +1593,11 @@ internal object MediaTools {
         speechCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.35f, "Scanning speech segments")
+                listener.onProgress(0.05f, "read")
                 val doc = session.snapshotDoc()
-                val lines = extractActiveSpeechSegments(doc)
+                val lines = extractWhisperSegments(doc, modelId, isolateLyricsVocals = false) { frac, stage ->
+                    listener.onProgress(frac, stage)
+                } ?: extractActiveSpeechSegments(doc)
                 if (speechCancelled.get()) return@thread listener.onFailed("Cancelled")
                 if (lines.isEmpty()) {
                     return@thread listener.onFailed("No spoken audio detected on the timeline.")
@@ -830,16 +1613,37 @@ internal object MediaTools {
     }
 
     fun autoLyrics(session: MobileSession, modelId: String, replace: Boolean, listener: SpeechListener) {
-        autoCaptions(session, modelId, replace, listener)
+        speechCancelled.set(false)
+        thread(start = true) {
+            try {
+                listener.onProgress(0.05f, "read")
+                val doc = session.snapshotDoc()
+                val lines = extractWhisperSegments(doc, modelId, isolateLyricsVocals = true) { frac, stage ->
+                    listener.onProgress(frac, stage)
+                } ?: extractActiveSpeechSegments(doc)
+                if (speechCancelled.get()) return@thread listener.onFailed("Cancelled")
+                if (lines.isEmpty()) {
+                    return@thread listener.onFailed("No sung or spoken vocals detected on the timeline.")
+                }
+                val cues = lines.map { Triple(seconds(it.startUs), seconds(it.endUs), it.text) }
+                val v = SessionTextTools.placeCaptions(session, cues, replace = replace)
+                listener.onProgress(1f, "Done")
+                listener.onDone(v)
+            } catch (t: Throwable) {
+                listener.onFailed(t.message ?: "Auto lyrics failed")
+            }
+        }
     }
 
     fun transcript(session: MobileSession, modelId: String, listener: TranscriptListener) {
         speechCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.4f, "Analyzing audio")
+                listener.onProgress(0.05f, "read")
                 val doc = session.snapshotDoc()
-                val lines = extractActiveSpeechSegments(doc)
+                val lines = extractWhisperSegments(doc, modelId, isolateLyricsVocals = false) { frac, stage ->
+                    listener.onProgress(frac, stage)
+                } ?: extractActiveSpeechSegments(doc)
                 if (speechCancelled.get()) return@thread listener.onFailed("Cancelled")
                 listener.onProgress(1f, "Done")
                 listener.onDone(lines)
@@ -866,9 +1670,10 @@ internal object MediaTools {
         speechCancelled.set(false)
         thread(start = true) {
             try {
-                listener.onProgress(0.25f, "Synthesizing speech")
+                listener.onProgress(0.2f, "load")
                 val outFile = File(File(session.path(), "media").apply { mkdirs() }, "tts-${seq.getAndIncrement()}.wav")
-                synthesizeTtsWav(text, voice, outFile)
+                listener.onProgress(0.45f, "generate")
+                synthesizeTtsWav(text, modelId, voice, outFile)
                 if (speechCancelled.get()) return@thread listener.onFailed("Cancelled")
                 val info = session.importSound(outFile.absolutePath)
                 val v = session.addAudio(info.id, atUs)
@@ -891,9 +1696,9 @@ internal object MediaTools {
                 val audioClipsToAdd = ArrayList<Pair<String, Double>>()
                 lines.forEachIndexed { idx, line ->
                     if (speechCancelled.get()) return@thread listener.onFailed("Cancelled")
-                    listener.onProgress((idx + 0.5f) / lines.size, "Reading line ${idx + 1}/${lines.size}")
+                    listener.onProgress((idx + 0.5f) / lines.size, "generate")
                     val outFile = File(File(session.path(), "media").apply { mkdirs() }, "cap-${seq.getAndIncrement()}.wav")
-                    synthesizeTtsWav(line, voice, outFile)
+                    synthesizeTtsWav(line, modelId, voice, outFile)
                     val info = session.importSound(outFile.absolutePath)
                     val durSec = seconds(info.durationUs).coerceAtLeast(0.6)
                     cues.add(Triple(cursorSec, cursorSec + durSec, line))
@@ -913,7 +1718,13 @@ internal object MediaTools {
         }
     }
 
-    private fun synthesizeTtsWav(text: String, voice: Int, outFile: File) {
+    private fun synthesizeTtsWav(text: String, modelId: String, voice: Int, outFile: File) {
+        if (NativeRustBridge.hasCapability("speech.kokoro.tts-wav")) {
+            val modelDir = SpeechModels.resolveKokoroDir(modelId)
+            if (modelDir != null && NativeRustBridge.kokoroTts(modelDir.absolutePath, text, voice, 1.0f, outFile.absolutePath)) {
+                return
+            }
+        }
         val ctx = EngineEnv.appContext
         if (ctx != null) {
             val initLatch = CountDownLatch(1)
@@ -972,6 +1783,110 @@ internal object MediaTools {
             samples[i] = (sin(2.0 * PI * baseFreq * t) * env).toFloat()
         }
         writeWav(outFile, samples, rate)
+    }
+
+    private fun readWavPcmInfo(wav: File): Triple<Int, Long, Long>? {
+        if (!wav.isFile || wav.length() <= 44L) return null
+        val bytes = wav.length()
+        FileInputStream(wav).use { fis ->
+            val hdr = ByteArray(44)
+            if (fis.read(hdr) < 44) return null
+            val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+            if (bb.getInt(0) != 0x46464952 || bb.getInt(8) != 0x45564157) return null // RIFF..WAVE
+            var pos = 12L
+            var sampleRate = 16000
+            fis.channel.position(12L)
+            val chunkHdr = ByteArray(8)
+            while (pos + 8L <= bytes) {
+                if (fis.read(chunkHdr) < 8) break
+                val cbb = ByteBuffer.wrap(chunkHdr).order(ByteOrder.LITTLE_ENDIAN)
+                val id = String(chunkHdr, 0, 4, Charsets.US_ASCII)
+                val sz = cbb.getInt(4).toLong() and 0xFFFF_FFFFL
+                pos += 8L
+                if (id == "fmt " && sz >= 16L) {
+                    val fmt = ByteArray(16)
+                    if (fis.read(fmt) == 16) {
+                        sampleRate = ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN).getInt(4)
+                    }
+                    if (sz > 16L) fis.channel.position(pos + sz)
+                } else if (id == "data") {
+                    return Triple(sampleRate, pos, min(sz, bytes - pos))
+                } else {
+                    fis.channel.position(pos + sz)
+                }
+                pos += sz + (sz and 1L)
+                fis.channel.position(pos)
+            }
+        }
+        return null
+    }
+
+    private fun appendWavDataBytes(wav: File, dataOffset: Long, dataSize: Long, out: FileOutputStream) {
+        val buf = ByteArray(64 * 1024)
+        FileInputStream(wav).use { fis ->
+            fis.channel.position(dataOffset)
+            var left = dataSize
+            while (left > 0L) {
+                val n = fis.read(buf, 0, min(buf.size.toLong(), left).toInt())
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                left -= n
+            }
+        }
+    }
+
+    private fun readWavAsMono16kFloat(wav: File): FloatArray? {
+        val info = readWavPcmInfo(wav) ?: return null
+        val (_, offset, size) = info
+        val count = (size / 2L).toInt()
+        if (count <= 0) return FloatArray(0)
+        val raw = ByteArray(count * 2)
+        FileInputStream(wav).use { fis ->
+            fis.channel.position(offset)
+            var got = 0
+            while (got < raw.size) {
+                val n = fis.read(raw, got, raw.size - got)
+                if (n <= 0) break
+                got += n
+            }
+        }
+        val sb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val out = FloatArray(count)
+        for (i in 0 until count) {
+            out[i] = sb.get() / 32768f
+        }
+        return out
+    }
+
+    private fun writeEmptyWavHeader(out: FileOutputStream, sampleRate: Int) {
+        val hdr = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        hdr.put("RIFF".toByteArray(Charsets.US_ASCII))
+        hdr.putInt(36)
+        hdr.put("WAVE".toByteArray(Charsets.US_ASCII))
+        hdr.put("fmt ".toByteArray(Charsets.US_ASCII))
+        hdr.putInt(16)
+        hdr.putShort(1.toShort())
+        hdr.putShort(1.toShort())
+        hdr.putInt(sampleRate)
+        hdr.putInt(sampleRate * 2)
+        hdr.putShort(2.toShort())
+        hdr.putShort(16.toShort())
+        hdr.put("data".toByteArray(Charsets.US_ASCII))
+        hdr.putInt(0)
+        out.write(hdr.array())
+    }
+
+    private fun patchWavSizes(wav: File, totalDataBytes: Long) {
+        val riffSize = (36L + totalDataBytes).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val dataSize = totalDataBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        RandomAccessFile(wav, "rw").use { raf ->
+            raf.seek(4L)
+            val b4 = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(riffSize).array()
+            raf.write(b4)
+            raf.seek(40L)
+            val d4 = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(dataSize).array()
+            raf.write(d4)
+        }
     }
 
     private fun writeWav(out: File, pcm: FloatArray, sampleRate: Int) {

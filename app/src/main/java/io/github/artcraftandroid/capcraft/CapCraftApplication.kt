@@ -21,7 +21,9 @@ class CapCraftApplication : Application() {
             runCatching {
                 File(cacheDir, "exports").mkdirs()
                 io.github.artcraftandroid.capcraft.core.EngineEnv.appContext = applicationContext
+                io.github.artcraftandroid.capcraft.core.RiveEngine.ensureInitialized(applicationContext)
                 init(filesDir.absolutePath, cacheDir.absolutePath)
+                io.github.artcraftandroid.capcraft.core.SampleProjectBuilder.ensureInitialDemoProject()
                 engineLoaded = true
             }
         }

@@ -128,6 +128,15 @@ internal class GpuSceneRenderer(
     )
 
     private val dynamicLayerTextures = HashMap<String, DynamicTexSlot>()
+    private val cutoutTextures = object : LinkedHashMap<String, Int>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>): Boolean {
+            if (size > 24) {
+                GLES20.glDeleteTextures(1, intArrayOf(eldest.value), 0)
+                return true
+            }
+            return false
+        }
+    }
 
     private val lutTextures3D = HashMap<String, Pair<Int, Int>>()
     private val lutTextures2D = HashMap<String, Pair<Int, Int>>()
@@ -184,6 +193,8 @@ internal class GpuSceneRenderer(
         overlayTextures.clear()
         dynamicLayerTextures.values.forEach { if (it.texId != 0) GLES20.glDeleteTextures(1, intArrayOf(it.texId), 0) }
         dynamicLayerTextures.clear()
+        cutoutTextures.values.forEach { GLES20.glDeleteTextures(1, intArrayOf(it), 0) }
+        cutoutTextures.clear()
         lutTextures3D.values.forEach { GLES20.glDeleteTextures(1, intArrayOf(it.first), 0) }
         lutTextures3D.clear()
         lutTextures2D.values.forEach { GLES20.glDeleteTextures(1, intArrayOf(it.first), 0) }
@@ -211,6 +222,10 @@ internal class GpuSceneRenderer(
             }
             dynamicLayerTextures.values.forEach { if (it.texId != 0) GLES20.glDeleteTextures(1, intArrayOf(it.texId), 0) }
             dynamicLayerTextures.clear()
+            while (cutoutTextures.size > 6) {
+                val eldest = cutoutTextures.entries.firstOrNull() ?: break
+                cutoutTextures.remove(eldest.key)?.let { GLES20.glDeleteTextures(1, intArrayOf(it), 0) }
+            }
         }
 
         val tl = doc.optJSONObject("timeline")
@@ -324,6 +339,7 @@ internal class GpuSceneRenderer(
             }
             activeInTrack.sortBy { it.optDouble("start", 0.0) }
 
+            val tlExtra = tl.optJSONObject("extra")
             for (clip in activeInTrack) {
                 val kind = clip.optString("kind")
                 val start = clip.optDouble("start", 0.0)
@@ -332,7 +348,7 @@ internal class GpuSceneRenderer(
                 when (kind) {
                     "video", "image" -> {
                         val m = mediaMap[clip.optString("mediaId")] ?: continue
-                        drawVisualClipGpu(clip, m, atNorm, time - start, time.toFloat(), rw, rh, scrubFast, isPlaying, useOffscreen)
+                        drawVisualClipGpu(clip, m, tlExtra, atNorm, time - start, time.toFloat(), rw, rh, scrubFast, isPlaying, useOffscreen)
                     }
                     "layer" -> {
                         val effs = clip.optJSONArray("videoEffects") ?: clip.optJSONArray("filters")
@@ -351,7 +367,7 @@ internal class GpuSceneRenderer(
                         }
                     }
                     "shape", "text" -> drawOverlayClipGpu(clip, atNorm, time - start, time.toFloat(), rw, rh, cachedFonts, useOffscreen)
-                    "svg", "lottie", "model3d", "threejs" -> drawDynamicLayerGpu(clip, kind, atNorm, time - start, time.toFloat(), rw, rh, scrubFast, useOffscreen)
+                    "svg", "lottie", "model3d", "threejs", "rive" -> drawDynamicLayerGpu(clip, kind, atNorm, time - start, time.toFloat(), rw, rh, scrubFast, useOffscreen)
                 }
             }
         }
@@ -573,6 +589,7 @@ internal class GpuSceneRenderer(
     private fun drawVisualClipGpu(
         clip: JSONObject,
         media: JSONObject,
+        tlExtra: JSONObject?,
         atNorm: Double,
         localTimeSec: Double,
         timelineTimeSec: Float,
@@ -657,11 +674,19 @@ internal class GpuSceneRenderer(
             else -> zeroVec4
         }
 
-        val cm = FrameCompositor.buildColorMatrixForClip(clip)
+        val cm = buildClipColorMatrixWithDeflicker(clip, path, localTimeSec, tlExtra)
         val (lutId, lutMix) = findLutOnClip(clip)
         val mask = resolveMaskSpec(clip)
         val keySpec = resolveKeySpec(clip)
-        val inlineFx = resolveInlineShaderFx(clip)
+        val srcTimeUs = if (kind == "image") 0L else videoSourceTimeUs(clip, localTimeSec)
+        val inlineFx = resolveClipInlineFx(clip, path, localTimeSec, srcTimeUs, tlExtra)
+        val cutoutTexId = if (inlineFx.mode == GpuShaders.EFFECT_BODY) {
+            val bodyEntry = tlExtra?.optJSONObject("capcraftBody")?.optJSONObject(clip.optString("id"))
+            val bodyMaskPath = PoseFaceEngine.resolveBodyMaskPath(bodyEntry, localTimeSec)
+            if (bodyMaskPath != null) uploadMaskTexturePath(bodyMaskPath) else resolveCutoutTexId(clip, localTimeSec)
+        } else {
+            resolveCutoutTexId(clip, localTimeSec)
+        }
 
         val rawBlend = GpuShaders.blendModeIndex(clip.optString("blend"))
         val useShaderBlend = offscreenActive && rawBlend != GpuShaders.BLEND_NORMAL
@@ -690,6 +715,7 @@ internal class GpuSceneRenderer(
                     blendMode = if (useShaderBlend) rawBlend else GpuShaders.BLEND_NORMAL,
                     backdropTexId = blendBackdrop, flashColor = flashVec,
                     texW = tex.second.first, texH = tex.second.second,
+                    cutoutTexId = cutoutTexId,
                 )
             }
         } else {
@@ -714,6 +740,17 @@ internal class GpuSceneRenderer(
                     blendMode = if (useShaderBlend) rawBlend else GpuShaders.BLEND_NORMAL,
                     backdropTexId = blendBackdrop, flashColor = flashVec,
                     texW = mw, texH = mh,
+                    cutoutTexId = cutoutTexId,
+                )
+                maybeBlendSlowMoNeighborGpu(
+                    clip = clip, path = path, tlExtra = tlExtra,
+                    atUs = atUs, scrubFast = scrubFast, imgDim = imgDim,
+                    cx = cx, cy = cy, drawW = drawW, drawH = drawH,
+                    rotDeg = rot, rotX = rotX, rotY = rotY, zOffset = zOffset,
+                    flipH = flipH, flipV = flipV, cropRect = cropRect,
+                    opacity = opacity, wipeProg = wipeProg, cm = cm, lutId = lutId, lutMix = lutMix,
+                    mask = mask, key = keySpec, fx = inlineFx, timeSec = timelineTimeSec,
+                    cutoutTexId = cutoutTexId,
                 )
             } else {
                 if (loggedFallbacks.add(path)) {
@@ -727,11 +764,13 @@ internal class GpuSceneRenderer(
                     val effW = (bmp.width * (1f - cL - cR)).coerceAtLeast(1f)
                     val effH = (bmp.height * (1f - cT - cB)).coerceAtLeast(1f)
                     val fit = min(canvasW / effW, canvasH / effH)
+                    val drawW = effW * fit * scale * stretchX * transScale
+                    val drawH = effH * fit * scale * stretchY * transScale
                     drawQuad2D(
                         texId = uploaded, texMatrix = flipYMatrix,
                         cx = cx, cy = cy,
-                        drawW = effW * fit * scale * stretchX * transScale,
-                        drawH = effH * fit * scale * stretchY * transScale,
+                        drawW = drawW,
+                        drawH = drawH,
                         rotDeg = rot, rotX = rotX, rotY = rotY, zOffset = zOffset, use25D = true,
                         flipH = flipH, flipV = flipV, cropRect = cropRect,
                         opacity = opacity, wipeProg = wipeProg, cm = cm, lutId = lutId, lutMix = lutMix,
@@ -739,6 +778,17 @@ internal class GpuSceneRenderer(
                         blendMode = if (useShaderBlend) rawBlend else GpuShaders.BLEND_NORMAL,
                         backdropTexId = blendBackdrop, flashColor = flashVec,
                         texW = bmp.width, texH = bmp.height,
+                        cutoutTexId = cutoutTexId,
+                    )
+                    maybeBlendSlowMoNeighborGpu(
+                        clip = clip, path = path, tlExtra = tlExtra,
+                        atUs = atUs, scrubFast = scrubFast, imgDim = imgDim,
+                        cx = cx, cy = cy, drawW = drawW, drawH = drawH,
+                        rotDeg = rot, rotX = rotX, rotY = rotY, zOffset = zOffset,
+                        flipH = flipH, flipV = flipV, cropRect = cropRect,
+                        opacity = opacity, wipeProg = wipeProg, cm = cm, lutId = lutId, lutMix = lutMix,
+                        mask = mask, key = keySpec, fx = inlineFx, timeSec = timelineTimeSec,
+                        cutoutTexId = cutoutTexId,
                     )
                 }
             }
@@ -761,10 +811,11 @@ internal class GpuSceneRenderer(
         val kind = clip.optString("kind")
         val hasWordReveal = FrameCompositor.findEffectParams(clip, "capcraft.word-reveal") != null
         val revealBucket = if (hasWordReveal) (localTimeSec * 24.0).roundToInt() else 0
+        val fxHash = clip.optJSONArray("videoEffects")?.toString()?.hashCode() ?: 0
         val styleHash = if (kind == "shape") {
-            clip.optJSONObject("shape")?.toString()?.hashCode() ?: 0
+            (clip.optJSONObject("shape")?.toString()?.hashCode() ?: 0) * 31 + fxHash
         } else {
-            clip.optJSONObject("text")?.toString()?.hashCode() ?: 0
+            ((clip.optJSONObject("text")?.toString()?.hashCode() ?: 0) * 31 + fxHash) * 31 + fontsMap.size
         }
         val key = "$clipId|$styleHash|$revealBucket|${w}x$h"
         var entry = overlayTextures[key]
@@ -854,6 +905,7 @@ internal class GpuSceneRenderer(
                 )
             }
             "model3d" -> Filament3DEngine.renderClipBitmap(clip, localTimeSec, targetDim, exactMode = exactMode, scrubFast = scrubFast)
+            "rive" -> RiveEngine.renderClipBitmap(clip, localTimeSec, targetDim, exactMode = exactMode, scrubFast = scrubFast)
             else -> ThreeJsBridgeEngine.renderClipBitmap(clip, localTimeSec, targetDim, exactMode = exactMode, scrubFast = scrubFast)
         } ?: return
         if (bmp.isRecycled) return
@@ -1209,6 +1261,190 @@ internal class GpuSceneRenderer(
         }
     }
 
+    private fun buildClipColorMatrixWithDeflicker(
+        clip: JSONObject,
+        path: String,
+        localTimeSec: Double,
+        tlExtra: JSONObject?,
+    ): ColorMatrix? {
+        val baseCm = FrameCompositor.buildColorMatrixForClip(clip)
+        val gain = resolveDeflickerGain(tlExtra, path, localTimeSec)
+        if (abs(gain - 1f) < 0.005f) return baseCm
+        val gainCm = ColorMatrix(
+            floatArrayOf(
+                gain, 0f, 0f, 0f, 0f,
+                0f, gain, 0f, 0f, 0f,
+                0f, 0f, gain, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f,
+            ),
+        )
+        return if (baseCm != null) ColorMatrix(baseCm).apply { postConcat(gainCm) } else gainCm
+    }
+
+    private fun resolveDeflickerGain(tlExtra: JSONObject?, path: String, localTimeSec: Double): Float {
+        val dfMap = tlExtra?.optJSONObject("capcraftDeflickered") ?: return 1f
+        if (!dfMap.has(path)) return 1f
+        val obj = dfMap.optJSONObject(path) ?: return 1f
+        val samples = obj.optJSONArray("samples") ?: return 1f
+        if (samples.length() == 0) return 1f
+        var prevAt = samples.getJSONObject(0).optDouble("at", 0.0)
+        var prevGain = samples.getJSONObject(0).optDouble("gain", 1.0)
+        if (localTimeSec <= prevAt || samples.length() == 1) return prevGain.toFloat().coerceIn(0.75f, 1.35f)
+        for (i in 1 until samples.length()) {
+            val s = samples.getJSONObject(i)
+            val at = s.optDouble("at", prevAt)
+            val gain = s.optDouble("gain", 1.0)
+            if (localTimeSec <= at) {
+                val f = ((localTimeSec - prevAt) / (at - prevAt).coerceAtLeast(1e-5)).coerceIn(0.0, 1.0)
+                return (prevGain + (gain - prevGain) * f).toFloat().coerceIn(0.75f, 1.35f)
+            }
+            prevAt = at
+            prevGain = gain
+        }
+        return prevGain.toFloat().coerceIn(0.75f, 1.35f)
+    }
+
+    private fun resolveClipInlineFx(
+        clip: JSONObject,
+        path: String,
+        localTimeSec: Double,
+        srcTimeUs: Long,
+        tlExtra: JSONObject?,
+    ): ClipShaderFx {
+        // 1. Body effect (`capcraftBody[clipId]`) takes precedence when active on foreground+background
+        val bodyEntry = tlExtra?.optJSONObject("capcraftBody")?.optJSONObject(clip.optString("id"))
+        val bodyKind = bodyEntry?.optString("kind").orEmpty()
+        if (bodyKind.isNotEmpty() && bodyKind != "none") {
+            val code = bodyKindCode(bodyKind)
+            if (code > 0) {
+                return ClipShaderFx(
+                    mode = GpuShaders.EFFECT_BODY,
+                    amount = 1f,
+                    params = floatArrayOf(code.toFloat(), 0f, 0f, 0f),
+                )
+            }
+        }
+
+        // 2. Retouch (`capcraft.retouch`) constrained by ML Kit face oval
+        FrameCompositor.findEffectParams(clip, "capcraft.retouch")?.let { rp ->
+            val soften = (rp.optDouble("soften", 0.0).toFloat() / 100f).coerceIn(0f, 1f)
+            val brighten = (rp.optDouble("brighten", 0.0).toFloat() / 100f).coerceIn(0f, 1f)
+            if (soften > 0.01f || brighten > 0.01f) {
+                val subj = PoseFaceEngine.getOrDetect(path, srcTimeUs, bmp = null, blocking = exactMode)
+                val face = subj?.faceBounds?.firstOrNull()
+                val fCx = face?.centerX() ?: 0f
+                val fCy = face?.centerY() ?: 0f
+                val fR = face?.let { max(it.width(), it.height()) * 0.65f } ?: 0f
+                return ClipShaderFx(
+                    mode = GpuShaders.EFFECT_RETOUCH,
+                    amount = soften,
+                    params = floatArrayOf(brighten, fCx, fCy, fR),
+                )
+            }
+        }
+
+        // 3. Per-clip Motion Blur (`capcraftBlurred[path]`)
+        val mb = tlExtra?.optJSONObject("capcraftBlurred")?.optJSONObject(path)
+        if (mb != null) {
+            val blur = (mb.optDouble("blur", 0.0).toFloat() / 100f).coerceIn(0f, 1f)
+            val blend = (mb.optDouble("blend", 0.0).toFloat() / 100f).coerceIn(0f, 1f)
+            if (blur > 0.01f && blend > 0.01f) {
+                val times = mb.optInt("times", 1).coerceIn(1, 2)
+                val dirMode = mb.optInt("direction", 0)
+                val dirFlag = when (dirMode) {
+                    1 -> 1f
+                    2 -> -1f
+                    else -> 0f
+                }
+                val angleDeg = mb.optDouble("angleDeg", 0.0)
+                val mag = mb.optDouble("magnitude", 0.9).toFloat().coerceIn(0.3f, 2.2f)
+                val rad = Math.toRadians(angleDeg)
+                val pxAmount = (blur * blend * times * (12f + 22f * mag)).coerceIn(2f, 64f)
+                return ClipShaderFx(
+                    mode = GpuShaders.EFFECT_MOTION_BLUR,
+                    amount = pxAmount,
+                    dirX = cos(rad).toFloat(),
+                    dirY = sin(rad).toFloat(),
+                    params = floatArrayOf(dirFlag, 0f, 0f, 0f),
+                )
+            }
+        }
+
+        return resolveInlineShaderFx(clip)
+    }
+
+    private fun maybeBlendSlowMoNeighborGpu(
+        clip: JSONObject,
+        path: String,
+        tlExtra: JSONObject?,
+        atUs: Long,
+        scrubFast: Boolean,
+        imgDim: Int,
+        cx: Float,
+        cy: Float,
+        drawW: Float,
+        drawH: Float,
+        rotDeg: Float,
+        rotX: Float,
+        rotY: Float,
+        zOffset: Float,
+        flipH: Boolean,
+        flipV: Boolean,
+        cropRect: FloatArray,
+        opacity: Float,
+        wipeProg: Float,
+        cm: ColorMatrix?,
+        lutId: String?,
+        lutMix: Float,
+        mask: MaskSpec,
+        key: KeySpec,
+        fx: ClipShaderFx,
+        timeSec: Float,
+        cutoutTexId: Int,
+    ) {
+        if (scrubFast) return
+        val sm = tlExtra?.optJSONObject("capcraftSmoothed") ?: return
+        if (!sm.has(path)) return
+        val speed = clip.optDouble("speed", 1.0)
+        if (speed >= 0.95) return
+        val stepUs = (sm.optJSONObject(path)?.optLong("stepUs", 33_333L) ?: 33_333L).coerceIn(16_000L, 66_667L)
+        val rem = (atUs % stepUs).toFloat() / stepUs
+        if (rem < 0.08f || rem > 0.92f) return
+        if (!exactMode && opacity < 0.05f) return
+        val neighborUs = ((atUs / stepUs) + 1L) * stepUs
+        val neighborBmp = MediaProbe.decodeVideoFrame(path, neighborUs, min(imgDim, 720)) ?: return
+        val slowKey = "$path#slowmo"
+        val uploaded = GpuShaders.uploadBitmapTexture(neighborBmp, fallbackVideoTex[slowKey] ?: 0)
+        fallbackVideoTex[slowKey] = uploaded
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        drawQuad2D(
+            texId = uploaded, texMatrix = flipYMatrix,
+            cx = cx, cy = cy, drawW = drawW, drawH = drawH,
+            rotDeg = rotDeg, rotX = rotX, rotY = rotY, zOffset = zOffset, use25D = true,
+            flipH = flipH, flipV = flipV, cropRect = cropRect,
+            opacity = (opacity * rem).coerceIn(0f, 1f),
+            wipeProg = wipeProg, cm = cm, lutId = lutId, lutMix = lutMix,
+            mask = mask, key = key, fx = fx, timeSec = timeSec,
+            blendMode = GpuShaders.BLEND_NORMAL, backdropTexId = 0, flashColor = zeroVec4,
+            texW = neighborBmp.width, texH = neighborBmp.height, cutoutTexId = cutoutTexId,
+        )
+    }
+
+    private fun bodyKindCode(kind: String): Int = when (kind.lowercase()) {
+        "blur" -> 1
+        "pop" -> 2
+        "spot" -> 3
+        "neon" -> 4
+        "aura" -> 5
+        "lines" -> 6
+        "dream" -> 7
+        "trippy" -> 8
+        "glitch" -> 9
+        "comic" -> 10
+        else -> 0
+    }
+
     private fun resolveInlineShaderFx(clip: JSONObject): ClipShaderFx {
         val ve = clip.optJSONArray("videoEffects") ?: return ClipShaderFx()
         for (i in 0 until ve.length()) {
@@ -1310,6 +1546,23 @@ internal class GpuSceneRenderer(
         }
     }
 
+    private fun resolveCutoutTexId(clip: JSONObject, localTimeSec: Double): Int {
+        val maskPath = CutoutMasks.resolveMaskPath(clip, localTimeSec) ?: return 0
+        return uploadMaskTexturePath(maskPath)
+    }
+
+    private fun uploadMaskTexturePath(maskPath: String): Int {
+        val file = java.io.File(maskPath)
+        if (!file.isFile) return 0
+        val key = "$maskPath#${file.lastModified()}#${file.length()}"
+        cutoutTextures[key]?.let { return it }
+        val bmp = android.graphics.BitmapFactory.decodeFile(maskPath) ?: return 0
+        val texId = GpuShaders.uploadBitmapTexture(bmp)
+        bmp.recycle()
+        cutoutTextures[key] = texId
+        return texId
+    }
+
     private fun drawQuad2D(
         texId: Int, texMatrix: FloatArray, cx: Float, cy: Float, drawW: Float, drawH: Float,
         rotDeg: Float, rotX: Float, rotY: Float, zOffset: Float, use25D: Boolean,
@@ -1317,14 +1570,14 @@ internal class GpuSceneRenderer(
         opacity: Float, wipeProg: Float, cm: ColorMatrix?, lutId: String?, lutMix: Float,
         mask: MaskSpec, key: KeySpec, fx: ClipShaderFx, timeSec: Float,
         blendMode: Int, backdropTexId: Int, flashColor: FloatArray,
-        texW: Int, texH: Int,
+        texW: Int, texH: Int, cutoutTexId: Int = 0,
     ) {
         val prog = prog2D ?: return
         drawQuadInternal(
             prog, GLES20.GL_TEXTURE_2D, texId, texMatrix,
             cx, cy, drawW, drawH, rotDeg, rotX, rotY, zOffset, use25D, flipH, flipV, cropRect,
             opacity, wipeProg, cm, lutId, lutMix, mask, key, fx, timeSec,
-            blendMode, backdropTexId, flashColor, texW, texH,
+            blendMode, backdropTexId, flashColor, texW, texH, cutoutTexId,
         )
     }
 
@@ -1335,14 +1588,14 @@ internal class GpuSceneRenderer(
         opacity: Float, wipeProg: Float, cm: ColorMatrix?, lutId: String?, lutMix: Float,
         mask: MaskSpec, key: KeySpec, fx: ClipShaderFx, timeSec: Float,
         blendMode: Int, backdropTexId: Int, flashColor: FloatArray,
-        texW: Int, texH: Int,
+        texW: Int, texH: Int, cutoutTexId: Int = 0,
     ) {
         val prog = progOes ?: return
         drawQuadInternal(
             prog, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId, texMatrix,
             cx, cy, drawW, drawH, rotDeg, rotX, rotY, zOffset, use25D, flipH, flipV, cropRect,
             opacity, wipeProg, cm, lutId, lutMix, mask, key, fx, timeSec,
-            blendMode, backdropTexId, flashColor, texW, texH,
+            blendMode, backdropTexId, flashColor, texW, texH, cutoutTexId,
         )
     }
 
@@ -1354,7 +1607,7 @@ internal class GpuSceneRenderer(
         opacity: Float, wipeProg: Float, cm: ColorMatrix?, lutId: String?, lutMix: Float,
         mask: MaskSpec, key: KeySpec, fx: ClipShaderFx, timeSec: Float,
         blendMode: Int, backdropTexId: Int, flashColor: FloatArray,
-        texW: Int, texH: Int,
+        texW: Int, texH: Int, cutoutTexId: Int = 0,
     ) {
         GLES20.glUseProgram(prog.id)
 
@@ -1457,6 +1710,15 @@ internal class GpuSceneRenderer(
         GLES20.glUniform2f(prog.uTexelSize, 1f / texW.coerceAtLeast(1), 1f / texH.coerceAtLeast(1))
         GLES20.glUniform4fv(prog.uTintColor, 1, fx.tint, 0)
         GLES20.glUniform4fv(prog.uFlashColor, 1, flashColor, 0)
+
+        GLES20.glUniform1i(prog.uCutoutTex, 3)
+        if (cutoutTexId != 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cutoutTexId)
+            GLES20.glUniform1i(prog.uHasCutout, 1)
+        } else {
+            GLES20.glUniform1i(prog.uHasCutout, 0)
+        }
 
         posBuf.position(0)
         uvBuf.position(0)
