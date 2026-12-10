@@ -1,0 +1,26 @@
+[package]
+name = "concat-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "concat_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+concat-core = { path = "../concat-core" }
+concat-project = { path = "../concat-project" }
+concat-vision = { path = "../concat-vision", features = ["infer"] }
+concat-media = { path = "../concat-media", features = ["android-static"] }
+jni = "0.21.1"
+serde_json.workspace = true
+serde.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+sherpa-onnx = { version = "=1.13.7", default-features = false, features = ["shared"] }
+whisper-rs = { version = "0.16", default-features = false, features = ["raw-api"] }
+
+[lints]
+workspace = true

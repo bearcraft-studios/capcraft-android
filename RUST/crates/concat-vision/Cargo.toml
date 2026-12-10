@@ -1,0 +1,21 @@
+[package]
+name = "concat-vision"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+infer = ["dep:ort"]
+
+[dependencies]
+concat-core.workspace = true
+concat-project.workspace = true
+png = "0.17"
+ort = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ort = { workspace = true, optional = true, features = ["api-27"] }
+
+[lints]
+workspace = true

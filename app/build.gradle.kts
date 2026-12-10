@@ -14,6 +14,9 @@ android {
         applicationId = "com.aistudio.capcraft.krmvqx"
         minSdk = 29
         targetSdk = 36
+        ndk {
+            abiFilters += setOf("arm64-v8a", "armeabi-v7a")
+        }
         versionCode = appVersionCode
         versionName = appVersion
     }
@@ -31,9 +34,6 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             signingConfig = signingConfigs.getByName("debugConfig")
-            ndk {
-                abiFilters += listOf("arm64-v8a", "x86_64")
-            }
         }
         release {
             isMinifyEnabled = true

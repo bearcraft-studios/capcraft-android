@@ -1515,7 +1515,11 @@ internal object MediaTools {
                 if (speechCancelled.get()) throw MobileException("Cancelled")
 
                 onProgress((0.25f + baseProgress * 0.75f).coerceIn(0.1f, 0.95f), if (whisperRan) "recognize" else "load")
-                val segs = NativeRustBridge.whisperTranscribe(pcmForWhisper, whisperModel.absolutePath)
+                val segs = NativeRustBridge.whisperTranscribe(
+                    pcmForWhisper,
+                    whisperModel.absolutePath,
+                    language = "auto",
+                )
                 if (segs != null) {
                     whisperRan = true
                     for ((segStart, segEnd, text) in segs) {

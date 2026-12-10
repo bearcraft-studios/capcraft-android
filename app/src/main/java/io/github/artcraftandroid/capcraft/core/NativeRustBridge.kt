@@ -164,11 +164,16 @@ object NativeRustBridge {
     internal fun whisperTranscribe(
         pcm16kMono: FloatArray,
         modelPath: String,
+        language: String = "auto",
     ): List<Triple<Double, Double, String>>? {
         if (!hasCapability("speech.whisper.offline-captions")) return null
         if (pcm16kMono.isEmpty() || modelPath.isBlank()) return emptyList()
         return try {
-            val raw = nativeWhisperTranscribe(floatArrayToF32LeBytes(pcm16kMono), modelPath)
+            val raw = nativeWhisperTranscribe(
+                floatArrayToF32LeBytes(pcm16kMono),
+                modelPath,
+                language.ifBlank { "auto" },
+            )
             val arr = JSONArray(raw)
             val out = ArrayList<Triple<Double, Double, String>>(arr.length())
             for (i in 0 until arr.length()) {
@@ -427,7 +432,11 @@ object NativeRustBridge {
     private external fun nativeDecodeMediaFrame(path: String, timeSeconds: Float): ByteArray
 
     @JvmStatic
-    private external fun nativeWhisperTranscribe(pcmF32Le: ByteArray, modelPath: String): String
+    private external fun nativeWhisperTranscribe(
+        pcmF32Le: ByteArray,
+        modelPath: String,
+        language: String,
+    ): String
 
     @JvmStatic
     private external fun nativeKokoroTts(
