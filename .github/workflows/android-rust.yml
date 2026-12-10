@@ -39,6 +39,11 @@ jobs:
           for abi in arm64-v8a armeabi-v7a; do
             library="app/src/main/jniLibs/$abi/libconcat_android.so"
             for symbol in \
+              Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeVersion \
+              Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeCapabilitiesJson \
+              Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeCutoutMask \
+              Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeApplyBrush \
+              Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeTrackCameraMotion \
               Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeWhisperTranscribe \
               Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeKokoroTts \
               Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeDenoisePcm \
