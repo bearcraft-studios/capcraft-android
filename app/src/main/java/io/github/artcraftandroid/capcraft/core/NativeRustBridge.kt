@@ -350,6 +350,57 @@ object NativeRustBridge {
         }
     }
 
+    /** Measures frame-to-frame optical-flow motion for motion effects. */
+    internal fun estimateOpticalFlow(
+        previousFrame: Bitmap,
+        nextFrame: Bitmap,
+    ): CameraStepResult? {
+        if (!hasCapability("vision.optical-flow.motion")) return null
+        val maxSide = when (AutoAdaptiveGovernor.budgets().tier) {
+            DeviceTier.CONSTRAINED -> 224
+            DeviceTier.BALANCED -> 288
+            DeviceTier.HIGH -> 320
+        }
+        val prevScaled = ensureScaledArgbBitmap(previousFrame, maxSide)
+        val nextScaled = if (nextFrame.width == prevScaled.width && nextFrame.height == prevScaled.height && nextFrame.config == Bitmap.Config.ARGB_8888) {
+            nextFrame
+        } else {
+            Bitmap.createScaledBitmap(nextFrame, prevScaled.width, prevScaled.height, true).let { bmp ->
+                if (bmp.config == Bitmap.Config.ARGB_8888) bmp
+                else bmp.copy(Bitmap.Config.ARGB_8888, false).also { if (bmp !== nextFrame) bmp.recycle() }
+            }
+        }
+        return try {
+            val raw = nativeEstimateOpticalFlow(
+                bitmapToTightRgba(prevScaled),
+                bitmapToTightRgba(nextScaled),
+                prevScaled.width,
+                prevScaled.height,
+            )
+            val obj = JSONObject(raw)
+            if (obj.optString("status", "flat") != "moved") {
+                CameraStepResult(false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+            } else {
+                val tr = obj.optJSONObject("transform") ?: JSONObject()
+                CameraStepResult(
+                    moved = true,
+                    a = tr.optDouble("a", 1.0),
+                    b = tr.optDouble("b", 0.0),
+                    tx = tr.optDouble("tx", 0.0),
+                    ty = tr.optDouble("ty", 0.0),
+                    scale = obj.optDouble("scale", 1.0),
+                    rotationRadians = obj.optDouble("rotationRadians", 0.0),
+                )
+            }
+        } catch (t: Throwable) {
+            PerfLog.w(TAG, "nativeEstimateOpticalFlow failed: ${t.message}")
+            null
+        } finally {
+            if (prevScaled !== previousFrame && !prevScaled.isRecycled) prevScaled.recycle()
+            if (nextScaled !== nextFrame && !nextScaled.isRecycled) nextScaled.recycle()
+        }
+    }
+
     internal fun enhanceBitmap(
         bitmap: Bitmap,
         modelPath: String,
@@ -462,6 +513,14 @@ object NativeRustBridge {
 
     @JvmStatic
     private external fun nativeTrackCameraMotion(
+        previousRgba: ByteArray,
+        nextRgba: ByteArray,
+        width: Int,
+        height: Int,
+    ): String
+
+    @JvmStatic
+    private external fun nativeEstimateOpticalFlow(
         previousRgba: ByteArray,
         nextRgba: ByteArray,
         width: Int,

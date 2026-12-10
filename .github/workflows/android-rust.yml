@@ -44,7 +44,8 @@ jobs:
               Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeDenoisePcm \
               Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeProbeMedia \
               Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeDecodeMediaFrame \
-              Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeEnhanceFrame; do
+              Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeEnhanceFrame \
+              Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeEstimateOpticalFlow; do
               "$nm" -D --defined-only "$library" | grep -Fq "$symbol" || {
                 echo "Missing JNI symbol $symbol in $library" >&2
                 exit 1

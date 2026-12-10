@@ -1,7 +1,7 @@
 use concat_media::FrameSource;
-use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jbyteArray, jfloat, jint, jstring};
+use jni::JNIEnv;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -254,6 +254,55 @@ pub extern "system" fn Java_io_github_artcraftandroid_capcraft_core_NativeRustBr
     }
 }
 
+/// Measures frame-to-frame optical flow for motion blur and smooth slow-motion.
+/// The result uses the same normalized transform contract as camera tracking,
+/// but has a dedicated capability and JNI symbol for effect pipelines.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeEstimateOpticalFlow(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    first_rgba: JByteArray<'_>,
+    second_rgba: JByteArray<'_>,
+    width: jint,
+    height: jint,
+) -> jstring {
+    let result = (|| {
+        let first = read_frame(&mut env, &first_rgba, width, height)?;
+        let second = read_frame(&mut env, &second_rgba, width, height)?;
+        let mut tracker = concat_vision::stabilize::track::Tracker::new();
+        let _ = tracker.push(concat_vision::stabilize::track::Gray::of_frame(&first));
+        let measured = tracker.push(concat_vision::stabilize::track::Gray::of_frame(&second));
+        let value = match measured {
+            concat_vision::stabilize::track::Measured::Moved(transform) => serde_json::json!({
+                "status": "moved",
+                "transform": {
+                    "a": transform.a,
+                    "b": transform.b,
+                    "tx": transform.tx,
+                    "ty": transform.ty,
+                    "scale": transform.scale(),
+                    "rotationRadians": transform.angle()
+                }
+            }),
+            concat_vision::stabilize::track::Measured::Flat => {
+                serde_json::json!({"status": "flat"})
+            }
+            concat_vision::stabilize::track::Measured::First => {
+                serde_json::json!({"status": "first"})
+            }
+        };
+        serde_json::to_string(&value)
+            .map_err(|error| format!("optical-flow serialization failed: {error}"))
+    })();
+    match result {
+        Ok(json) => to_java_string(&mut env, &json),
+        Err(error) => {
+            throw_error(&mut env, &format!("optical-flow analysis failed: {error}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Restores and optionally enlarges one RGBA frame with the supplied ONNX model.
 /// The result is [width LE, height LE, packed RGBA8], matching the Kotlin decoder.
 #[unsafe(no_mangle)]
@@ -410,6 +459,7 @@ mod tests {
     fn only_compiled_capabilities_are_reported() {
         let json = serde_json::to_string(&concat_core::EngineInfo::current()).unwrap();
         assert!(json.contains("vision.cutout.selfie"));
+        assert!(json.contains("vision.optical-flow.motion"));
         assert!(json.contains("vision.enhance.real-esrgan"));
         assert!(json.contains("speech.whisper.offline-captions"));
         assert!(json.contains("speech.kokoro.tts-wav"));

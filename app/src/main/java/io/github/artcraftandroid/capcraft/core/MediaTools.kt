@@ -890,7 +890,8 @@ internal object MediaTools {
                             val atUs = micros((srcStart + dur * at * speed).coerceAtLeast(0.0))
                             val curBmp = MediaProbe.decodeVideoFrame(path, atUs, dim)
                             if (curBmp != null && prevBmp != null) {
-                                val rustStep = NativeRustBridge.trackCameraStep(prevBmp!!, curBmp)
+                                val rustStep = NativeRustBridge.estimateOpticalFlow(prevBmp!!, curBmp)
+                                    ?: NativeRustBridge.trackCameraStep(prevBmp!!, curBmp)
                                 val (dx, dy) = if (rustStep != null && rustStep.moved) {
                                     rustStep.tx to rustStep.ty
                                 } else {
@@ -1042,7 +1043,12 @@ internal object MediaTools {
                             val atUs = micros((srcStart + localSec * speed).coerceAtLeast(0.0))
                             val curBmp = MediaProbe.decodeVideoFrame(path, atUs, 200)
                             if (curBmp != null && prevBmp != null) {
-                                val (dx, dy) = PoseFaceEngine.estimateBlockMotion(prevBmp!!, curBmp)
+                                val rustStep = NativeRustBridge.estimateOpticalFlow(prevBmp!!, curBmp)
+                                val (dx, dy) = if (rustStep != null && rustStep.moved) {
+                                    rustStep.tx to rustStep.ty
+                                } else {
+                                    PoseFaceEngine.estimateBlockMotion(prevBmp!!, curBmp)
+                                }
                                 sumMotion += kotlin.math.hypot(dx, dy)
                                 pairs++
                             }
