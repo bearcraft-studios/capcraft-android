@@ -37,7 +37,9 @@ Jembatan JNI di Kotlin (`app/src/main/java/io/github/artcraftandroid/capcraft/co
 
 ## 1. Tahap 1 — Mengembalikan Build Rust Penuh di GitHub (Tanpa Upload `.so` Manual)
 
-Folder `src/` saat ini berisi 9 crate inti (`concat-project`, `concat-effects`, `concat-media`, `concat-vision`, `concat-speech`, `concat-render`, `concat-export`, `concat-text`, `concat-host`), `src/rust-toolchain.toml` (`1.93.1`), dan 3 skrip di `src/scripts/` (`ffmpeg-mobile.sh`, `sherpa-mobile.sh`, `mobile-env.sh`).
+Status implementasi: **selesai untuk pipeline Android**. Workspace khusus bridge Android berada di `RUST/`; sumber engine desktop yang lebih lengkap tetap berada di `src/`. Commit `275afed` sudah lulus [GitHub Actions](https://github.com/hafefrock/capcraft-android/actions/runs/48590587647) untuk build Rust kedua ABI, verifikasi simbol JNI, test crate, build APK debug, dan verifikasi library native di dalam APK.
+
+Workspace `RUST/` berisi lima crate yang diperlukan untuk bridge Android (`concat-core`, `concat-project`, `concat-vision`, `concat-media`, `concat-android`).
 
 ### A. 4 Komponen `src/` yang Harus Dilengkapi di Repo GitHub
 1. **Workspace Root (`src/Cargo.toml` & `src/Cargo.lock`)**
@@ -55,7 +57,7 @@ Folder `src/` saat ini berisi 9 crate inti (`concat-project`, `concat-effects`, 
 3. **Crate JNI Android (`src/crates/concat-android`)**
    - Set `crate-type = ["cdylib"]` dan nama library `concat_android` sehingga menghasilkan `libconcat_android.so`.
    - Pertahankan **seluruh 10 simbol JNI** dengan package `io.github.artcraftandroid.capcraft.core.NativeRustBridge` agar kode Kotlin tetap kompatibel 100%, sambil siap ditambah simbol baru di tahap selanjutnya.
-4. **Dukungan ABI 32-bit `armeabi-v7a` (Opsional untuk HP 32-bit / Redmi A3)**
+4. **Dukungan ABI 32-bit `armeabi-v7a` (Selesai untuk pipeline Android)**
    - Tambahkan target `armv7a-linux-androideabi` ke:
      - `src/scripts/ffmpeg-mobile.sh`: case `--arch=arm --cpu=armv7-a --enable-neon` + linker `--extra-ldflags="-Wl,-z,max-page-size=16384"`.
      - `src/scripts/sherpa-mobile.sh`: pemetaan ke folder `jniLibs/armeabi-v7a`.
