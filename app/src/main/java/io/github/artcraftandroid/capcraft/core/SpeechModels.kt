@@ -17,6 +17,10 @@ internal object SpeechModels {
     private const val WHISPER_UPSTREAM_COMMIT = "5359861c739e955e79d9a303bcbc70fb988958b1"
     private const val GTCRN_FILE = "gtcrn_simple.onnx"
     private const val GTCRN_ESTIMATE_BYTES = 540_000L
+    private const val ENHANCE_FILE = "realesr-general-x4v3.onnx"
+    private const val ENHANCE_SIZE_BYTES = 4_866_417L
+    private const val ENHANCE_SHA256 = "1940a93ee08283a0a7286183186357b1688fe9fa8ede74604b424586aaddf112"
+    private const val ENHANCE_URL = "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx?download=true"
 
     private data class WhisperEntry(
         val id: String,
@@ -139,6 +143,8 @@ internal object SpeechModels {
     private fun whisperFile(id: String): File = File(whisperDir(), "ggml-$id.bin")
     private fun kokoroDir(id: String): File = File(ttsDir(), id)
     private fun gtcrnFile(): File = File(denoiseDir(), GTCRN_FILE)
+    private fun enhanceDir(): File = File(EngineEnv.modelsDir, "vision").apply { mkdirs() }
+    private fun enhanceFile(): File = File(enhanceDir(), ENHANCE_FILE)
 
     private fun isValidKokoroDir(dir: File): Boolean {
         if (!dir.isDirectory) return false
@@ -212,6 +218,41 @@ internal object SpeechModels {
     fun resolveGtcrnModel(): File? {
         val f = gtcrnFile()
         return if (f.isFile && f.length() > 64_000L) f else null
+    }
+
+    fun resolveEnhanceModel(): File? {
+        val f = enhanceFile()
+        return if (f.isFile && f.length() == ENHANCE_SIZE_BYTES) f else null
+    }
+
+    fun ensureEnhanceModel(
+        cancelFlag: AtomicBoolean,
+        onProgress: (Float, String) -> Unit,
+    ): File {
+        resolveEnhanceModel()?.let { return it }
+        val target = enhanceFile()
+        val partial = File(enhanceDir(), "$ENHANCE_FILE.part")
+        fetchFile(
+            urls = listOf(ENHANCE_URL),
+            partial = partial,
+            estimateBytes = ENHANCE_SIZE_BYTES,
+            expectedSha256 = ENHANCE_SHA256,
+            cancelFlag = cancelFlag,
+        ) { rec, tot ->
+            val frac = if (tot > 0L) (rec.toFloat() / tot).coerceIn(0f, 0.99f) else 0f
+            onProgress(frac, "download")
+        }
+        if (partial.length() != ENHANCE_SIZE_BYTES) {
+            partial.delete()
+            throw MobileException("Downloaded Enhance model has an unexpected size.")
+        }
+        if (target.exists()) target.delete()
+        if (!partial.renameTo(target)) {
+            partial.copyTo(target, overwrite = true)
+            partial.delete()
+        }
+        onProgress(1f, "Ready")
+        return target
     }
 
     fun ensureGtcrnModel(

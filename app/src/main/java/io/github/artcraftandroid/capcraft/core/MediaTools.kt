@@ -576,8 +576,12 @@ internal object MediaTools {
                 val sourcePath = sourceMedia?.optString("path").orEmpty()
 
                 if (on && sourceMedia?.optString("kind") == "image" && sourcePath.isNotBlank()) {
-                    val model = enhanceModelFile()
-                        ?: return@thread listener.onFailed("Enhance model is not installed")
+                    val model = SpeechModels.resolveEnhanceModel() ?: run {
+                        listener.onProgress(0.05f, "download")
+                        SpeechModels.ensureEnhanceModel(enhanceCancelled) { fraction, stage ->
+                            listener.onProgress((0.05f + fraction * 0.35f).coerceAtMost(0.4f), stage)
+                        }
+                    }
                     val source = BitmapFactory.decodeFile(sourcePath)
                         ?: return@thread listener.onFailed("Unable to read image")
                     val enhanced = try {
@@ -657,14 +661,6 @@ internal object MediaTools {
                 listener.onFailed(t.message ?: "Enhance failed")
             }
         }
-    }
-
-    private fun enhanceModelFile(): File? {
-        val candidates = listOf(
-            File(EngineEnv.modelsDir, "vision/realesr-general-x4v3.onnx"),
-            File(EngineEnv.modelsDir, "realesr-general-x4v3.onnx"),
-        )
-        return candidates.firstOrNull { it.isFile && it.length() > 1024L }
     }
 
     private fun replaceMotionKeys(
