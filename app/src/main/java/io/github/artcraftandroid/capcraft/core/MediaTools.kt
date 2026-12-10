@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.capcraft.core
 
+import android.graphics.BitmapFactory
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -565,8 +566,50 @@ internal object MediaTools {
         thread(start = true) {
             try {
                 listener.onProgress(0.5f, "Enhancing image quality")
-                Thread.sleep(150)
                 if (enhanceCancelled.get()) return@thread listener.onFailed("Cancelled")
+                val snapshot = session.snapshotDoc()
+                val clips = snapshot.getJSONObject("timeline").getJSONArray("clips")
+                val target = (0 until clips.length()).map { clips.getJSONObject(it) }
+                    .firstOrNull { it.optString("id") == clipId }
+                    ?: return@thread listener.onFailed("Clip not found")
+                val sourceMedia = session.findMedia(snapshot, target.optString("mediaId"))
+                val sourcePath = sourceMedia?.optString("path").orEmpty()
+
+                if (on && sourceMedia?.optString("kind") == "image" && sourcePath.isNotBlank()) {
+                    val model = enhanceModelFile()
+                        ?: return@thread listener.onFailed("Enhance model is not installed")
+                    val source = BitmapFactory.decodeFile(sourcePath)
+                        ?: return@thread listener.onFailed("Unable to read image")
+                    val enhanced = try {
+                        NativeRustBridge.enhanceBitmap(source, model.absolutePath, factor = 2, strength = 0.8f)
+                    } finally {
+                        if (!source.isRecycled) source.recycle()
+                    } ?: return@thread listener.onFailed("Native enhance failed")
+
+                    val output = File(session.path(), "generated/enhance-${UUID.randomUUID()}.png")
+                    output.parentFile?.mkdirs()
+                    try {
+                        FileOutputStream(output).use { stream ->
+                            if (!enhanced.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, stream)) {
+                                return@thread listener.onFailed("Unable to save enhanced image")
+                            }
+                        }
+                    } finally {
+                        if (!enhanced.isRecycled) enhanced.recycle()
+                    }
+                    val derived = session.import(output.absolutePath)
+                    val v = session.mutate("Enhance image") { d ->
+                        val arr = d.getJSONObject("timeline").getJSONArray("clips")
+                        val c = (0 until arr.length()).map { arr.getJSONObject(it) }
+                            .firstOrNull { it.optString("id") == clipId }
+                        c?.put("mediaId", derived.id)
+                            ?.put("enhanced", JSONObject().put("on", true).put("sourceMediaId", target.optString("mediaId")))
+                        null
+                    }
+                    listener.onProgress(1f, "Done")
+                    return@thread listener.onDone(v)
+                }
+
                 val v = session.mutate("Enhance") { d ->
                     val tl = d.getJSONObject("timeline")
                     val extra = tl.optJSONObject("extra") ?: JSONObject().also { tl.put("extra", it) }
@@ -576,6 +619,11 @@ internal object MediaTools {
                         val c = clips.getJSONObject(i)
                         if (c.optString("id") == clipId) {
                             val path = session.findMedia(d, c.optString("mediaId"))?.optString("path").orEmpty()
+                            val enhancedState = c.optJSONObject("enhanced")
+                            if (!on && enhancedState?.optString("sourceMediaId").orEmpty().isNotBlank()) {
+                                c.put("mediaId", enhancedState.optString("sourceMediaId"))
+                            }
+                            c.put("enhanced", JSONObject().put("on", on))
                             if (path.isNotEmpty()) {
                                 if (on) q.put(path, JSONObject().put("enhanced", true)) else q.remove(path)
                             }
@@ -609,6 +657,14 @@ internal object MediaTools {
                 listener.onFailed(t.message ?: "Enhance failed")
             }
         }
+    }
+
+    private fun enhanceModelFile(): File? {
+        val candidates = listOf(
+            File(EngineEnv.modelsDir, "vision/realesr-general-x4v3.onnx"),
+            File(EngineEnv.modelsDir, "realesr-general-x4v3.onnx"),
+        )
+        return candidates.firstOrNull { it.isFile && it.length() > 1024L }
     }
 
     private fun replaceMotionKeys(
