@@ -34,7 +34,7 @@ for i in "${!ABIS[@]}"; do
     echo "Run src/scripts/ffmpeg-mobile.sh $target $ffmpeg_dir" >&2
     exit 4
   fi
-  sherpa_lib_dir="$ROOT/app/src/main/jniLibs/$abi"
+  sherpa_lib_dir="$WORKSPACE/vendor/sherpa-onnx/jniLibs/$abi"
   for library in libsherpa-onnx-c-api.so libonnxruntime.so; do
     if [[ ! -s "$sherpa_lib_dir/$library" ]]; then
       echo "Sherpa runtime missing for $abi: $sherpa_lib_dir/$library" >&2
@@ -52,6 +52,9 @@ for i in "${!ABIS[@]}"; do
     exit 3
   fi
   mkdir -p "$(dirname "$destination")"
+  for library in libsherpa-onnx-c-api.so libonnxruntime.so libc++_shared.so; do
+    install -m 0644 "$sherpa_lib_dir/$library" "$ROOT/app/src/main/jniLibs/$abi/$library"
+  done
   install -m 0644 "$source" "$destination"
   echo "Installed $destination"
 done

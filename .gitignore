@@ -5,3 +5,6 @@ local.properties
 .gradle/
 .kotlin/
 build/
+/RUST/target/
+/RUST/vendor/
+app/src/main/jniLibs/*/*.so

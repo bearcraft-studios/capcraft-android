@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOCK_FILE="$ROOT/RUST/Cargo.lock"
 NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
-DEST_ROOT="${JNI_LIBS_DIR:-$ROOT/app/src/main/jniLibs}"
+DEST_ROOT="${SHERPA_ANDROID_LIB_DIR:-$ROOT/RUST/vendor/sherpa-onnx/jniLibs}"
 
 if [[ -z "$NDK" || ! -d "$NDK" ]]; then
   echo "Set ANDROID_NDK_HOME (or ANDROID_NDK_ROOT) to an installed Android NDK." >&2
