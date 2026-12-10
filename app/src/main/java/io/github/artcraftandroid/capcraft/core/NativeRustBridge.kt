@@ -350,6 +350,49 @@ object NativeRustBridge {
         }
     }
 
+    internal fun enhanceBitmap(
+        bitmap: Bitmap,
+        modelPath: String,
+        factor: Int = 2,
+        strength: Float = 0.75f,
+    ): Bitmap? {
+        if (!hasCapability("vision.enhance.real-esrgan") || modelPath.isBlank()) return null
+        val maxSide = when (AutoAdaptiveGovernor.budgets().tier) {
+            DeviceTier.CONSTRAINED -> 512
+            DeviceTier.BALANCED -> 768
+            DeviceTier.HIGH -> 1024
+        }
+        val prepared = ensureScaledArgbBitmap(bitmap, maxSide)
+        return try {
+            val requestedFactor = when {
+                factor >= 4 -> 4
+                factor >= 2 -> 2
+                else -> 1
+            }
+            val raw = nativeEnhanceFrame(
+                bitmapToTightRgba(prepared),
+                prepared.width,
+                prepared.height,
+                modelPath,
+                requestedFactor,
+                strength.coerceIn(0f, 1f),
+            )
+            if (raw.size < 8) return null
+            val header = ByteBuffer.wrap(raw, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
+            val width = header.int
+            val height = header.int
+            if (width <= 0 || height <= 0 || width.toLong() * height * 4L != raw.size - 8L) return null
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+                it.copyPixelsFromBuffer(ByteBuffer.wrap(raw, 8, raw.size - 8))
+            }
+        } catch (t: Throwable) {
+            PerfLog.w(TAG, "nativeEnhanceFrame failed: ${t.message}")
+            null
+        } finally {
+            if (prepared !== bitmap && !prepared.isRecycled) prepared.recycle()
+        }
+    }
+
     internal fun createBlankGrayMaskPng(width: Int = 256, height: Int = 256, fill: Int = 255): ByteArray {
         val w = width.coerceIn(16, 512)
         val h = height.coerceIn(16, 512)
@@ -424,6 +467,16 @@ object NativeRustBridge {
         width: Int,
         height: Int,
     ): String
+
+    @JvmStatic
+    private external fun nativeEnhanceFrame(
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        modelPath: String,
+        factor: Int,
+        strength: Float,
+    ): ByteArray
 
     @JvmStatic
     private external fun nativeProbeMedia(path: String): String

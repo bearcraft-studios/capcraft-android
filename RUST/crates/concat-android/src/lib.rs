@@ -3,6 +3,7 @@ use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jbyteArray, jfloat, jint, jstring};
 use serde::Deserialize;
+use std::path::Path;
 use std::sync::OnceLock;
 
 #[cfg(target_os = "android")]
@@ -71,6 +72,14 @@ fn read_frame(
     let pixels = read_bytes(env, rgba)?;
     concat_core::frame::Frame::from_rgba(width, height, pixels)
         .ok_or_else(|| "RGBA array length must equal width * height * 4".into())
+}
+
+fn frame_with_dimensions(frame: &concat_core::frame::Frame) -> Vec<u8> {
+    let mut output = Vec::with_capacity(8 + frame.pixels().len());
+    output.extend_from_slice(&frame.width().to_le_bytes());
+    output.extend_from_slice(&frame.height().to_le_bytes());
+    output.extend_from_slice(frame.pixels());
+    output
 }
 
 /// JNI method for `NativeRustBridge.nativeVersion()`.
@@ -245,6 +254,51 @@ pub extern "system" fn Java_io_github_artcraftandroid_capcraft_core_NativeRustBr
     }
 }
 
+/// Restores and optionally enlarges one RGBA frame with the supplied ONNX model.
+/// The result is [width LE, height LE, packed RGBA8], matching the Kotlin decoder.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeEnhanceFrame(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    rgba: JByteArray<'_>,
+    width: jint,
+    height: jint,
+    model_path: JString<'_>,
+    factor: jint,
+    strength: jfloat,
+) -> jbyteArray {
+    let result = (|| {
+        if !matches!(factor, 1 | 2 | 4) {
+            return Err("enhance factor must be 1, 2, or 4".to_owned());
+        }
+        if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+            return Err("enhance strength must be finite and between 0 and 1".to_owned());
+        }
+        let model_path: String = env
+            .get_string(&model_path)
+            .map_err(|error| format!("cannot read enhance model path: {error}"))?
+            .into();
+        if model_path.trim().is_empty() {
+            return Err("enhance model path must not be empty".to_owned());
+        }
+        let frame = read_frame(&mut env, &rgba, width, height)?;
+        let enhancer = concat_vision::Enhancer::load(Path::new(&model_path))
+            .map_err(|error| format!("enhance model load failed: {error}"))?;
+        let enhanced = enhancer
+            .enhance(&frame, factor as u32)
+            .map_err(|error| format!("enhance inference failed: {error}"))?;
+        let mixed = concat_vision::enhance::mix(enhanced, &frame, strength);
+        Ok::<_, String>(frame_with_dimensions(&mixed))
+    })();
+    match result {
+        Ok(bytes) => to_java_bytes(&mut env, &bytes),
+        Err(error) => {
+            throw_error(&mut env, &error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Probes a media file with FFmpeg and returns container stream metadata.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_artcraftandroid_capcraft_core_NativeRustBridge_nativeProbeMedia(
@@ -356,6 +410,7 @@ mod tests {
     fn only_compiled_capabilities_are_reported() {
         let json = serde_json::to_string(&concat_core::EngineInfo::current()).unwrap();
         assert!(json.contains("vision.cutout.selfie"));
+        assert!(json.contains("vision.enhance.real-esrgan"));
         assert!(json.contains("speech.whisper.offline-captions"));
         assert!(json.contains("speech.kokoro.tts-wav"));
         assert!(json.contains("speech.gtcrn.voice-denoise-wav"));

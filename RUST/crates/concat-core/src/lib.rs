@@ -52,6 +52,7 @@ impl EngineInfo {
                 "vision.cutout.selfie",
                 "vision.brush.mask",
                 "vision.camera.motion",
+                "vision.enhance.real-esrgan",
                 "media.ffmpeg.probe",
                 "media.ffmpeg.software-decode-frame",
                 "speech.whisper.offline-captions",
