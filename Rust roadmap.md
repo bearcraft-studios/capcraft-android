@@ -48,14 +48,14 @@ Jembatan JNI di Kotlin (`app/src/main/java/io/github/artcraftandroid/capcraft/co
 
 ## 1. Tahap 1 — Build Rust Penuh di GitHub (Tanpa Upload `.so` Manual)
 
-**Status: pipeline Android sudah ada.** Workspace yang di-build ada di **`RUST/`** (5 crate: `concat-core`, `concat-project`, `concat-vision`, `concat-media`, `concat-android`). Folder **`src/`** menyimpan 9 crate engine yang lebih lengkap (`concat-project`, `concat-effects`, `concat-media`, `concat-vision`, `concat-speech`, `concat-render`, `concat-export`, `concat-text`, `concat-host`), tetapi `src/` **belum bisa di-build**: tidak ada `src/Cargo.toml`, `concat-core`, maupun `concat-android` di sana.
+**Status: selesai.** Workspace yang di-build ada di **`RUST/`** (5 crate: `concat-core`, `concat-project`, `concat-vision`, `concat-media`, `concat-android`). Folder **`src/`** menyimpan 9 crate engine yang lebih lengkap (`concat-project`, `concat-effects`, `concat-media`, `concat-vision`, `concat-speech`, `concat-render`, `concat-export`, `concat-text`, `concat-host`), tetapi `src/` **belum bisa di-build**: tidak ada `src/Cargo.toml`, `concat-core`, maupun `concat-android` di sana, dan `concat-effects` tidak punya `Cargo.toml`.
 
 - [x] **Workspace root `RUST/Cargo.toml` + `RUST/Cargo.lock`**: `resolver = "3"`, edition 2024, `[workspace.dependencies]` (termasuk `ort` `load-dynamic`), dan `[profile.release]` mobile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`).
 - [x] **`concat-core` dan `concat-android`** ada di `RUST/crates/`; `concat-android` menghasilkan `libconcat_android.so` dengan 12 simbol JNI.
 - [x] **Dukungan ABI 32-bit `armeabi-v7a` (Redmi A3)**: `armv7-linux-androideabi` ada di workflow, dan `RUST/build-android.sh` membangun FFmpeg statis untuk kedua target.
 - [x] **Workflow otomatis `.github/workflows/android-rust.yml`**: Rust 1.93.1 + NDK 27.2.12479018, ambil Sherpa-ONNX (`RUST/fetch-sherpa-android.sh`), build kedua ABI (`RUST/build-android.sh`), verifikasi simbol JNI, `cargo test` untuk `concat-core`/`concat-project`/`concat-vision`, build `:app:assembleDebug`, cek 4 library ada di APK untuk kedua ABI dan tanpa `x86_64`, lalu upload artifact `capcraft-android-rust-debug`.
-- [ ] **Pastikan run Actions terbaru hijau** setelah commit `97a20d4` (status run belum diverifikasi dari repo).
-- [ ] **Tambahkan simbol baru ke daftar verifikasi `nm`** di workflow bila JNI bertambah (saat ini memeriksa 7 simbol, belum semua 12).
+- [x] **Run Actions terbaru hijau** (dikonfirmasi pengguna setelah commit `5a07374`, 2026-12-11).
+- [x] **Verifikasi `nm` di workflow mencakup seluruh 12 simbol JNI** (commit `5a07374`, run hijau).
 
 > **Catatan penting `jniLibs`:** pastikan hanya ada **satu versi `libc++_shared.so` per ABI** di `app/src/main/jniLibs/<abi>/` agar task Gradle `mergeDebugJniLibFolders` tidak bentrok.
 
@@ -65,7 +65,12 @@ Jembatan JNI di Kotlin (`app/src/main/java/io/github/artcraftandroid/capcraft/co
 
 Saat ini Kotlin masih merender preview/export melalui `GpuSceneRenderer.kt` dan `FrameCompositor.kt`. Kompositor `wgpu` (Vulkan) ada di `src/crates/concat-render` dan `concat-export`, tetapi **belum masuk workspace `RUST/`**.
 
-- [ ] **Prasyarat: masukkan crate engine dari `src/` ke workspace `RUST/`** (`concat-effects`, `concat-render`, `concat-export`, `concat-text`, `concat-speech`, `concat-host`) dan pastikan semuanya ter-resolve terhadap `concat-core` di `RUST/`, lalu lulus `cargo check` di Actions.
+- [ ] **Prasyarat: masukkan crate engine dari `src/` ke workspace `RUST/`**, satu crate per commit, dan pastikan tiap crate lulus `cargo check` di Actions. Urutan dependensi (dari `src/Cargo.lock`):
+  - [ ] `concat-effects` (butuh `Cargo.toml` baru: `concat-core`, `concat-project`, `naga`, `serde`, `thiserror`, `toml`)
+  - [ ] `concat-render` (butuh `wgpu`, `pollster`, `half`, `concat-vision`, `concat-effects`)
+  - [ ] `concat-export`
+  - [ ] `concat-text` (16 MB berisi font; dipindah lewat git, bukan API GitHub)
+  - [ ] `concat-speech`, `concat-host`
 - [ ] **Zero-Copy Preview via `ANativeWindow` / `Surface`**
   - Ekspor handle surface Android (`ANativeWindow_fromSurface`) dari `SurfaceView` / `TextureView` ke `wgpu` di `concat-render`.
   - Menghilangkan penyalinan `ByteArray` RGBA bolak-balik lewat JNI sehingga preview timeline 1080p/4K, LUT `.cube`, blend mode, dan transisi shader berjalan di GPU.
