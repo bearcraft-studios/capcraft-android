@@ -6,6 +6,9 @@ members = [
     "crates/concat-vision",
     "crates/concat-media",
     "crates/concat-android",
+    # Engine crates that still live in ../src; each points back here with
+    # `package.workspace` so they build as members of this workspace.
+    "../src/crates/concat-effects",
 ]
 
 [workspace.package]
@@ -19,6 +22,7 @@ concat-core = { path = "crates/concat-core" }
 concat-project = { path = "crates/concat-project" }
 concat-vision = { path = "crates/concat-vision" }
 concat-media = { path = "crates/concat-media" }
+concat-effects = { path = "../src/crates/concat-effects" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
