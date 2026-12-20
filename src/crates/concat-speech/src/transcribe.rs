@@ -356,6 +356,45 @@ pub struct TranscribeRequest {
     pub window: f64,
     /// Which model to use, e.g. "base.en".
     pub model_id: String,
+    /// The language being spoken, as a whisper code ("bn", "en", ...), or
+    /// `None`/`"auto"` to let whisper hear it for itself. Forcing the
+    /// language matters where detection guesses wrong from the first
+    /// window - quiet Bangla, say, which auto-detect often takes for
+    /// English and then captions in English or not at all.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// The spoken languages a request may name. Whisper hears more than these;
+/// the list is what the interface offers, and it grows with the interface -
+/// a code nobody offered is refused rather than passed to whisper to
+/// mishear silently.
+const LANGUAGES: &[&str] = &[
+    "en", "bn", "hi", "ur", "ar", "ja", "sl", "zh", "de", "es", "fr", "pt", "ru", "ko", "it",
+    "nl", "tr", "pl", "id", "vi", "th", "ta", "te", "ml", "mr", "pa", "gu", "kn", "fa", "he",
+    "uk", "ms",
+];
+
+/// The language whisper is told, for a request that named `requested` and a
+/// model that may or may not hear more than English.
+///
+/// An English-only model asked for "auto" still runs the detection, over a
+/// vocabulary it was never trained on, and "hears" Thai at one percent - so
+/// it is simply told English. Asked for a language it cannot hear, it is
+/// refused by name instead: captions in the wrong language, silently, are
+/// worse than no captions and a reason.
+fn language_for<'a>(requested: Option<&'a str>, multilingual: bool) -> Result<&'a str, String> {
+    match requested {
+        None | Some("auto") => Ok(if multilingual { "auto" } else { "en" }),
+        Some(code) if !LANGUAGES.contains(&code) => {
+            Err(format!("unsupported spoken language {code:?}"))
+        }
+        Some(code) if !multilingual && code != "en" => Err(
+            "This model hears English only - pick a multilingual model for other languages."
+                .to_owned(),
+        ),
+        Some(code) => Ok(code),
+    }
 }
 
 struct LoadedModel {
@@ -503,6 +542,12 @@ impl Transcriber {
         let job = self.gate.begin("transcription")?;
         let cancel = job.cancel_handle();
 
+        // The language is settled before any sound is decoded: a model that
+        // cannot hear it should say so at once, not after minutes of work.
+        // The table knows which models are English-only; the file on disk
+        // was hash-checked against it when it was downloaded.
+        let multilingual = known(&request.model_id).is_none_or(|model| !model.english_only);
+        let language = language_for(request.language.as_deref(), multilingual)?;
         let model_path = model_file(dirs, &request.model_id)?;
         if !model_path.is_file() {
             return Err(format!(
@@ -568,16 +613,12 @@ impl Transcriber {
             .unwrap_or(4);
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_n_threads(threads as i32);
-        // The language is whisper's to hear, when it can hear more than
-        // one: a multilingual model detects it from the first window. An
-        // English-only model asked for "auto" still runs the detection,
-        // over a vocabulary it was never trained on, and "hears" Thai at
-        // one percent - so it is simply told English.
-        params.set_language(Some(if context.is_multilingual() {
-            "auto"
-        } else {
-            "en"
-        }));
+        // The language settled above: the one the person named, or
+        // whisper's to hear from the first window when they named none.
+        // Never translated - captions are in the language spoken, which is
+        // the whole point of naming it.
+        params.set_language(Some(language));
+        params.set_translate(false);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -689,6 +730,7 @@ mod tests {
                     source_start: 0.0,
                     window,
                     model_id,
+                    language: std::env::var("CONCAT_CAPTION_LANGUAGE").ok(),
                 },
                 |_| {},
             )
@@ -717,6 +759,31 @@ mod tests {
         // Over no detected speech, or with no detector: whisper's times.
         assert_eq!(on_speech(40.0, 45.0, &speech), (40.0, 45.0));
         assert_eq!(on_speech(0.0, 7.0, &[]), (0.0, 7.0));
+    }
+
+    #[test]
+    fn a_named_language_is_the_language_whisper_is_told() {
+        // Bangla forced on a multilingual model: the case auto-detect
+        // gets wrong on quiet speech.
+        assert_eq!(language_for(Some("bn"), true), Ok("bn"));
+        assert_eq!(language_for(Some("en"), true), Ok("en"));
+        // Nothing named: whisper hears it, when it can hear more than one.
+        assert_eq!(language_for(None, true), Ok("auto"));
+        assert_eq!(language_for(Some("auto"), true), Ok("auto"));
+        // An English-only model is told English, never asked to detect.
+        assert_eq!(language_for(None, false), Ok("en"));
+        assert_eq!(language_for(Some("auto"), false), Ok("en"));
+        assert_eq!(language_for(Some("en"), false), Ok("en"));
+    }
+
+    #[test]
+    fn a_language_the_model_cannot_hear_is_refused_by_name() {
+        let refused = language_for(Some("bn"), false).expect_err("bn on base.en");
+        assert!(refused.contains("English only"), "{refused}");
+        // A code nobody offered is refused too, on either kind of model.
+        assert!(language_for(Some("xx"), true).is_err());
+        assert!(language_for(Some("xx"), false).is_err());
+        assert!(language_for(Some(""), true).is_err());
     }
 
     #[test]
@@ -782,6 +849,7 @@ mod real_audio {
             source_start: 0.0,
             window: 30.0,
             model_id: "tiny.en".to_owned(),
+            language: None,
         };
         let segments = transcriber
             .transcribe(&dirs, &request, |stage| eprintln!("{stage:?}"))

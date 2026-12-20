@@ -138,7 +138,7 @@ fun TranscriptPanel(vm: EditorViewModel) {
         val s = vm.session ?: return
         job = "Reading the sound" to 0f
         scope.launch(Threads.commands) {
-            runCatching { s.transcript(m.id, listener) }
+            runCatching { s.transcript(m.id, null, listener) }
                 .onFailure { e -> launch(Dispatchers.Main) { job = null; vm.message = e.userMessage } }
         }
     }

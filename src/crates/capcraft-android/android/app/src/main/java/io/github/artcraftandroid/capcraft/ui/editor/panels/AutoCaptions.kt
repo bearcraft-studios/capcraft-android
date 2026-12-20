@@ -141,11 +141,32 @@ fun CaptionTemplatesPanel(vm: EditorViewModel) {
     }
 }
 
-/** The language a caption model hears, as the sheet names it. */
-private fun languageOf(m: SpeechModel): String = when (m.id) {
-    "tiny" -> "Auto detect (fast)"
-    "base" -> "Auto detect"
-    "base.en" -> "English"
+/**
+ * A spoken language the sheet offers, and the code whisper is told.
+ * Naming the language is what makes Bangla work: left to detect it from
+ * the first seconds, whisper often takes quiet Bangla for English and
+ * captions it in English or not at all. A null code is detection, for
+ * speech whose language is not known ahead of time.
+ */
+private class SpokenLanguage(val name: String, val code: String?)
+
+private val SPOKEN_LANGUAGES = listOf(
+    SpokenLanguage("Auto detect", null),
+    SpokenLanguage("English", "en"),
+    SpokenLanguage("Bangla (বাংলা)", "bn"),
+)
+
+/**
+ * What a caption model trades away, as the sheet names it. The model is
+ * the quality choice now that the language is chosen separately: Small
+ * is the only one that hears Bangla well enough to caption it, and it is
+ * slower and a bigger download for it.
+ */
+private fun modelOf(m: SpeechModel): String = when (m.id) {
+    "tiny" -> "Tiny · fastest"
+    "base" -> "Base · balanced"
+    "base.en" -> "Base · English only"
+    "small" -> "Small · best, slower"
     else -> m.label
 }
 
@@ -160,7 +181,9 @@ fun AutoCaptionsSheet(vm: EditorViewModel, lyrics: Boolean = false) {
     val scope = rememberCoroutineScope()
     var models by remember { mutableStateOf<List<SpeechModel>>(emptyList()) }
     var model by remember { mutableIntStateOf(0) }
+    var language by remember { mutableIntStateOf(0) }
     var choosing by remember { mutableStateOf(false) }
+    var choosingLanguage by remember { mutableStateOf(false) }
     var look by remember { mutableIntStateOf(0) }
     var job by remember { mutableStateOf<Pair<String, Float>?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
@@ -171,7 +194,9 @@ fun AutoCaptionsSheet(vm: EditorViewModel, lyrics: Boolean = false) {
 
     LaunchedEffect(refresh) {
         models = withContext(Threads.thumbnails) {
-            runCatching { captionModels().filter { it.id == "tiny" || it.id == "base" || it.id == "base.en" } }.getOrDefault(emptyList())
+            // Small is offered here, not only in Settings: it is the model
+            // Bangla captions need, and hiding it hid the language with it.
+            runCatching { captionModels().filter { it.id == "tiny" || it.id == "base" || it.id == "base.en" || it.id == "small" } }.getOrDefault(emptyList())
         }
     }
     DisposableEffect(Unit) { onDispose { if (job != null) runCatching { cancelSpeech() } } }
@@ -224,6 +249,14 @@ fun AutoCaptionsSheet(vm: EditorViewModel, lyrics: Boolean = false) {
 
     fun generate() {
         val m = models.getOrNull(model) ?: return
+        val code = SPOKEN_LANGUAGES[language].code
+        // Bangla on a smaller model is captions nobody can use; the sheet
+        // steers to Small when Bangla is picked, and this keeps a stale
+        // choice from slipping past if the model list arrived late.
+        if (code == "bn" && m.id != "small") {
+            vm.message = "Bangla captions need the Small model."
+            return
+        }
         if (!m.downloaded) {
             job = "Downloading" to 0f
             runCatching { downloadSpeechModel(m.id, m.family, listener) }.onFailure { job = null; vm.message = it.userMessage }
@@ -233,9 +266,16 @@ fun AutoCaptionsSheet(vm: EditorViewModel, lyrics: Boolean = false) {
         job = "Reading the sound" to 0f
         scope.launch(Threads.commands) {
             runCatching {
-                if (lyrics) s.autoLyrics(m.id, replace && existing > 0, listener) else s.autoCaptions(m.id, replace && existing > 0, listener)
+                if (lyrics) s.autoLyrics(m.id, code, replace && existing > 0, listener) else s.autoCaptions(m.id, code, replace && existing > 0, listener)
             }
                 .onFailure { e -> launch(Dispatchers.Main) { job = null; vm.message = e.userMessage } }
+        }
+    }
+    // Bangla picked before the model list arrived still lands on Small.
+    LaunchedEffect(models, language) {
+        if (SPOKEN_LANGUAGES[language].code == "bn" && models.getOrNull(model)?.id != "small") {
+            val at = models.indexOfFirst { it.id == "small" }
+            if (at >= 0) model = at
         }
     }
     LaunchedEffect(models) {
@@ -272,20 +312,75 @@ fun AutoCaptionsSheet(vm: EditorViewModel, lyrics: Boolean = false) {
             }
             Spacer(Modifier.height(12.dp))
             Card {
-                val m = models.getOrNull(model)
-                SheetRow(LucideIcons.Languages, "Spoken language", m?.let(::languageOf) ?: "…", chevron = true, open = choosing) { choosing = !choosing }
-                if (choosing) {
-                    models.forEachIndexed { i, option ->
+                SheetRow(LucideIcons.Languages, "Spoken language", SPOKEN_LANGUAGES[language].name, chevron = true, open = choosingLanguage) {
+                    choosingLanguage = !choosingLanguage
+                    choosing = false
+                }
+                if (choosingLanguage) {
+                    SPOKEN_LANGUAGES.forEachIndexed { i, option ->
                         Row(
-                            Modifier.fillMaxWidth().height(44.dp).clickable { model = i; choosing = false }.padding(start = 48.dp, end = 14.dp),
+                            Modifier.fillMaxWidth().height(44.dp).clickable {
+                                language = i
+                                choosingLanguage = false
+                                // The language steers the model where the
+                                // pairing is known to fail: Bangla needs
+                                // Small, and detecting the language needs a
+                                // model that hears more than English.
+                                val wanted = when (option.code) {
+                                    "bn" -> "small"
+                                    null -> if (models.getOrNull(model)?.id == "base.en") "base" else null
+                                    else -> null
+                                }
+                                val at = models.indexOfFirst { it.id == wanted }
+                                if (at >= 0) model = at
+                            }.padding(start = 48.dp, end = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(languageOf(option), style = Type.Body.copy(color = if (i == model) Palette.Accent else Palette.Text), modifier = Modifier.weight(1f))
+                            Text(option.name, style = Type.Body.copy(color = if (i == language) Palette.Accent else Palette.Text), modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+                val m = models.getOrNull(model)
+                SheetRow(LucideIcons.Sparkles, "Caption model", m?.let(::modelOf) ?: "…", chevron = true, open = choosing) {
+                    choosing = !choosing
+                    choosingLanguage = false
+                }
+                if (choosing) {
+                    val bangla = SPOKEN_LANGUAGES[language].code == "bn"
+                    models.forEachIndexed { i, option ->
+                        // With Bangla spoken, only Small is a real choice;
+                        // the rest stay visible, greyed, so the size of the
+                        // download is a decision and not a surprise.
+                        val usable = !bangla || option.id == "small"
+                        Row(
+                            Modifier.fillMaxWidth().height(44.dp)
+                                .clickable(enabled = usable) { model = i; choosing = false }
+                                .padding(start = 48.dp, end = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                modelOf(option),
+                                style = Type.Body.copy(
+                                    color = when {
+                                        !usable -> Palette.TextSecondary
+                                        i == model -> Palette.Accent
+                                        else -> Palette.Text
+                                    },
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
                             Text(
                                 mb(option.sizeBytes) + if (option.downloaded) "" else "  ↓",
                                 style = Type.Small.copy(color = Palette.TextSecondary),
                             )
                         }
+                    }
+                    if (bangla) {
+                        Text(
+                            "Bangla uses the Small model - Tiny and Base mishear it too often. It downloads once and runs slower.",
+                            style = Type.Small.copy(color = Palette.TextSecondary),
+                            modifier = Modifier.padding(start = 48.dp, end = 14.dp, bottom = 12.dp),
+                        )
                     }
                 }
             }
