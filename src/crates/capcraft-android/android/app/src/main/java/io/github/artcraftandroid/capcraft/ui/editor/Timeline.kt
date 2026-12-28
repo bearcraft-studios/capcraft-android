@@ -27,19 +27,19 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.artcraftandroid.capcraft.R
 import io.github.artcraftandroid.capcraft.core.ClipView
 import io.github.artcraftandroid.capcraft.core.RowKind
 import io.github.artcraftandroid.capcraft.core.RowView
@@ -334,6 +335,7 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
     val pencilIcon = rememberVectorPainter(LucideIcons.Pencil)
     // painters keep one drawing at one size: the hint rows get their own
     val hintPlus = rememberVectorPainter(LucideIcons.Plus)
+    val labels = androidx.compose.ui.platform.LocalContext.current.resources
     val hintNote = rememberVectorPainter(LucideIcons.Music2)
     val hintText = rememberVectorPainter(LucideIcons.Type)
     val hintOverlay = rememberVectorPainter(LucideIcons.PictureInPicture2)
@@ -586,7 +588,7 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
                             drawRect(foldColour(row.kind), Offset(r.left, r.top), Size(r.width, layout.foldH))
                             return@forEach
                         }
-                        drawClip(vm, row.kind, clip, r, layout, measurer, textIcon, effectIcon, filterIcon, musicIcon)
+                        drawClip(labels, vm, row.kind, clip, r, layout, measurer, textIcon, effectIcon, filterIcon, musicIcon)
                     }
                 }
                 // the clip being dragged, over the others
@@ -595,7 +597,7 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
                     val clip = row.clips.firstOrNull { it.id == d.clipId } ?: return@let
                     val r = layout.clipRect(d.row, clip).translate(d.shownDx, if (d.row == 0) 0f else d.dy)
                     drawRoundRect(Color(0x55000000), r.topLeft + Offset(0f, 4 * dp), r.size, CornerRadius(4 * dp))
-                    drawClip(vm, row.kind, clip, r, layout, measurer, textIcon, effectIcon, filterIcon, musicIcon)
+                    drawClip(labels, vm, row.kind, clip, r, layout, measurer, textIcon, effectIcon, filterIcon, musicIcon)
                     if (d.row == 0) {
                         // where it will land among the main track's clips
                         val x = mainDropX(layout, row, clip, r.center.x)
@@ -621,7 +623,7 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
                         drawRect(Color(0xFF1C1C1C), Offset(r.center.x - 1 * dp, r.center.y - 4.5f * dp), Size(2 * dp, 9 * dp))
                     }
                 }
-                drawLeadingTiles(vm, layout, measurer, volumeOn, volumeOff, pencilIcon)
+                drawLeadingTiles(labels, vm, layout, measurer, volumeOn, volumeOff, pencilIcon)
                 // the first row of each kind keeps its kind's tile at the left
                 layout.rows.forEachIndexed { i, row ->
                     val icon = when (row.kind) {
@@ -643,7 +645,7 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
                         }
                     }
                 }
-                listOfNotNull(layout.addAudioRow?.let { it to "Add audio" }, layout.addTextRow?.let { it to "Add text" }).forEach { (r, text) ->
+                listOfNotNull(layout.addAudioRow?.let { it to labels.getString(R.string.ui_add_audio) }, layout.addTextRow?.let { it to labels.getString(R.string.ui_add_text) }).forEach { (r, text) ->
                     drawRect(Palette.HintRow, r.topLeft, r.size)
                     val s = 14 * dp
                     translate(r.left + 7 * dp, r.top + (r.height - s) / 2) {
@@ -654,7 +656,7 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
                     val tile = layout.hintTile(r)
                     if (tile.right > 0) {
                         drawRoundRect(Palette.HintRow, tile.topLeft, tile.size, CornerRadius(3 * dp))
-                        val icon = if (text == "Add audio") hintNote else hintText
+                        val icon = if (r == layout.addAudioRow) hintNote else hintText
                         val t = 16 * dp
                         translate(tile.left + (tile.width - t) / 2, tile.top + (tile.height - t) / 2) {
                             with(icon) { draw(Size(t, t), colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(Palette.HintIcon)) }
@@ -819,6 +821,7 @@ private fun mmss(us: Long): String {
 }
 
 private fun DrawScope.drawLeadingTiles(
+    labels: android.content.res.Resources,
     vm: EditorViewModel,
     layout: Layout,
     measurer: androidx.compose.ui.text.TextMeasurer,
@@ -838,7 +841,7 @@ private fun DrawScope.drawLeadingTiles(
             with(icon) { draw(Size(s, s), colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(Palette.DockText)) }
         }
         val label = measurer.measure(
-            if (muted) "Unmute\nclip" else "Mute\nclip",
+            if (muted) labels.getString(R.string.ui_unmute_nclip) else labels.getString(R.string.ui_mute_nclip),
             TextStyle(color = Palette.DockText, fontSize = 11.sp, lineHeight = 13.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center),
             constraints = androidx.compose.ui.unit.Constraints(maxWidth = mute.width.roundToInt().coerceAtLeast(1)),
         )
@@ -858,7 +861,7 @@ private fun DrawScope.drawLeadingTiles(
             with(pencil) { draw(Size(p, p), colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(Color.White)) }
         }
         val label = measurer.measure(
-            "Cover",
+            labels.getString(R.string.ui_cover),
             TextStyle(color = Color.White, fontSize = 11.sp, shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), blurRadius = 4f)),
         )
         drawText(label, topLeft = Offset(cover.left + (cover.width - label.size.width) / 2, cover.top + 29 * dp))
@@ -906,6 +909,7 @@ private fun DrawScope.drawCropped(b: Bitmap, r: Rect) {
 }
 
 private fun DrawScope.drawClip(
+    labels: android.content.res.Resources,
     vm: EditorViewModel,
     kind: RowKind,
     clip: ClipView,
@@ -970,7 +974,7 @@ private fun DrawScope.drawClip(
                 // what it treats shows once its kind is open, as the reference keeps the resting row to names
                 if (!filter && layout.open != null) {
                     val all = vm.rowOf(clip.id)?.allVideos == true
-                    x = drawChip(if (all) "All videos" else "Main video", x, inner, Color(0xD9FFFFFF), fill, measurer, dp)
+                    x = drawChip(if (all) labels.getString(R.string.ui_all_videos) else labels.getString(R.string.ui_main_video), x, inner, Color(0xD9FFFFFF), fill, measurer, dp)
                 }
                 drawChip(clip.name, x, inner, Color(0x24000000), Color(0xE6FFFFFF), measurer, dp)
             }
