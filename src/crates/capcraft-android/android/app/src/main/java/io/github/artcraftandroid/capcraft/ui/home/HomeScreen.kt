@@ -65,20 +65,23 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.artcraftandroid.capcraft.R
 import io.github.artcraftandroid.capcraft.core.ProjectSummary
 import io.github.artcraftandroid.capcraft.core.createProject
 import io.github.artcraftandroid.capcraft.core.deleteProject
-import io.github.artcraftandroid.capcraft.core.listTrash
-import io.github.artcraftandroid.capcraft.core.restoreProject
-import io.github.artcraftandroid.capcraft.core.trashProject
 import io.github.artcraftandroid.capcraft.core.duplicateProject
 import io.github.artcraftandroid.capcraft.core.listProjects
+import io.github.artcraftandroid.capcraft.core.listTrash
 import io.github.artcraftandroid.capcraft.core.renameProject
+import io.github.artcraftandroid.capcraft.core.restoreProject
+import io.github.artcraftandroid.capcraft.core.trashProject
 import io.github.artcraftandroid.capcraft.engine.Threads
 import io.github.artcraftandroid.capcraft.engine.clock
 import io.github.artcraftandroid.capcraft.engine.userMessage
@@ -177,38 +180,38 @@ private fun newProjectName(existing: List<ProjectSummary>): String {
 }
 
 /** A home shortcut: the tool that opens on the media picked for it. */
-private class Shortcut(val id: String, val label: String, val icon: ImageVector, val videoOnly: Boolean = true)
+private class Shortcut(val id: String, val label: Int, val icon: ImageVector, val videoOnly: Boolean = true)
 
 /**
  * The home tools, in the order the reference lists the ones that work on the phone alone. Shoot and
  * record hands over to the phone's camera; Audio tools opens a list of its own.
  */
 private val SHORTCUTS = listOf(
-    Shortcut("autocut", "AutoCut", LucideIcons.Clapperboard, videoOnly = false),
-    Shortcut("retouch", "Retouch", LucideIcons.Smile, videoOnly = false),
-    Shortcut("phototools", "Photo tools", LucideIcons.Image, videoOnly = false),
-    Shortcut("camera", "Shoot and record", LucideIcons.Camera),
-    Shortcut("enhance", "Auto enhance", LucideIcons.WandSparkles, videoOnly = false),
-    Shortcut("cover", "Cover maker", LucideIcons.ImagePlay),
-    Shortcut("captions", "Auto captions", LucideIcons.Captions),
-    Shortcut("removebg", "Remove background", LucideIcons.UserRoundX, videoOnly = false),
-    Shortcut("speed", "Adjust speed", LucideIcons.Gauge),
-    Shortcut("audiotools", "Audio tools", LucideIcons.AudioLines),
+    Shortcut("autocut", R.string.ui_autocut, LucideIcons.Clapperboard, videoOnly = false),
+    Shortcut("retouch", R.string.ui_retouch, LucideIcons.Smile, videoOnly = false),
+    Shortcut("phototools", R.string.ui_photo_tools, LucideIcons.Image, videoOnly = false),
+    Shortcut("camera", R.string.ui_shoot_and_record, LucideIcons.Camera),
+    Shortcut("enhance", R.string.ui_auto_enhance, LucideIcons.WandSparkles, videoOnly = false),
+    Shortcut("cover", R.string.ui_cover_maker, LucideIcons.ImagePlay),
+    Shortcut("captions", R.string.ui_auto_captions, LucideIcons.Captions),
+    Shortcut("removebg", R.string.ui_remove_background, LucideIcons.UserRoundX, videoOnly = false),
+    Shortcut("speed", R.string.ui_adjust_speed, LucideIcons.Gauge),
+    Shortcut("audiotools", R.string.ui_audio_tools, LucideIcons.AudioLines),
 )
 
 /** Photo tools' list: each a tool, with what it does in a line. */
 private val PHOTO_TOOLS = listOf(
-    Triple("collage", "Collage", "Lay two to nine photos or videos out together."),
-    Triple("lighting", "Smart lighting", "Brighten a dark photo in one tap."),
-    Triple("framecapture", "Frame capture", "Keep a still from a video as a photo."),
+    Triple("collage", R.string.ui_collage, R.string.ui_lay_two_to_nine_photos_or_videos_out_together),
+    Triple("lighting", R.string.ui_smart_lighting, R.string.ui_brighten_a_dark_photo_in_one_tap),
+    Triple("framecapture", R.string.ui_frame_capture, R.string.ui_keep_a_still_from_a_video_as_a_photo),
 )
 
 /** Audio tools' list: each a tool the picked video opens on, with what it does in a line. */
 private val AUDIO_TOOLS = listOf(
-    Triple("record", "Record", "Speak over a video as it plays."),
-    Triple("noise", "Reduce noise", "Quiet the hiss and hum behind a voice."),
-    Triple("enhancevoice", "Enhance voice", "Make a voice clearer and closer."),
-    Triple("extract", "Extract audio", "Take a video's sound out as a clip of its own."),
+    Triple("record", R.string.ui_record, R.string.ui_speak_over_a_video_as_it_plays),
+    Triple("noise", R.string.ui_reduce_noise, R.string.ui_quiet_the_hiss_and_hum_behind_a_voice),
+    Triple("enhancevoice", R.string.ui_enhance_voice, R.string.ui_make_a_voice_clearer_and_closer),
+    Triple("extract", R.string.ui_extract_audio, R.string.ui_take_a_video_s_sound_out_as_a_clip_of_its_own),
 )
 
 @Composable
@@ -334,7 +337,7 @@ fun HomeScreen(
         capture = uri
         runCatching { camera.launch(uri) }.onFailure {
             capture = null
-            message = "There is no camera app to record with"
+            message = homeContext.getString(R.string.ui_there_is_no_camera_app_to_record_with)
         }
     }
 
@@ -416,13 +419,13 @@ fun HomeScreen(
         }
 
         if (audioTools) {
-            ToolsSheet("Audio tools", AUDIO_TOOLS, onClose = { audioTools = false }) { id ->
+            ToolsSheet(stringResource(R.string.ui_audio_tools), AUDIO_TOOLS, onClose = { audioTools = false }) { id ->
                 audioTools = false
                 shortcut(id, videoOnly = true)
             }
         }
         if (photoTools) {
-            ToolsSheet("Photo tools", PHOTO_TOOLS, onClose = { photoTools = false }) { id ->
+            ToolsSheet(stringResource(R.string.ui_photo_tools), PHOTO_TOOLS, onClose = { photoTools = false }) { id ->
                 photoTools = false
                 val kinds = when (id) {
                     "collage" -> io.github.artcraftandroid.capcraft.ui.common.MediaKinds.BOTH
@@ -438,15 +441,15 @@ fun HomeScreen(
         if (deletingMany) {
             val picked = managing.orEmpty()
             HomeConfirm(
-                text = "Move ${picked.size} project${if (picked.size == 1) "" else "s"} to the Trash? They're kept there for 30 days.",
-                confirm = "Move",
+                text = pluralStringResource(R.plurals.move_projects, picked.size, picked.size),
+                confirm = stringResource(R.string.ui_move),
                 onDismiss = { deletingMany = false },
             ) {
                 deletingMany = false
                 managing = null
                 scope.launch {
                     withContext(Threads.commands) { picked.forEach { runCatching { trashProject(it) } } }
-                    message = "Moved to the Trash"
+                    message = homeContext.getString(R.string.ui_moved_to_the_trash)
                     refresh++
                 }
             }
@@ -479,14 +482,14 @@ fun HomeScreen(
         }
         deleting?.let { p ->
             HomeConfirm(
-                text = "Move this project to the Trash? It's kept there for 30 days.",
-                confirm = "Move",
+                text = stringResource(R.string.move_project),
+                confirm = stringResource(R.string.ui_move),
                 onDismiss = { deleting = null },
             ) {
                 deleting = null
                 scope.launch {
                     runCatching { withContext(Threads.commands) { trashProject(p.path) } }
-                        .onSuccess { message = "Moved to the Trash" }
+                        .onSuccess { message = homeContext.getString(R.string.ui_moved_to_the_trash) }
                         .onFailure { message = it.userMessage }
                     refresh++
                 }
@@ -500,7 +503,7 @@ fun HomeScreen(
                     trashMenu = null
                     scope.launch {
                         runCatching { withContext(Threads.commands) { restoreProject(p.path) } }
-                            .onSuccess { message = "Restored" }
+                            .onSuccess { message = homeContext.getString(R.string.ui_restored) }
                             .onFailure { message = it.userMessage }
                         refresh++
                     }
@@ -510,8 +513,8 @@ fun HomeScreen(
         }
         purging?.let { p ->
             HomeConfirm(
-                text = "Delete this project for good? This can't be undone.",
-                confirm = "Delete",
+                text = stringResource(R.string.delete_project),
+                confirm = stringResource(R.string.ui_delete),
                 onDismiss = { purging = null },
             ) {
                 purging = null
@@ -547,15 +550,15 @@ private fun EditTab(
                 Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Spacer(Modifier.weight(1f))
                     Box(Modifier.size(44.dp).clip(RoundedCornerShape(22.dp)).clickable(onClick = onSearch), contentAlignment = Alignment.Center) {
-                        Glyph(LucideIcons.Search, Color.White, size = 24.dp, description = "Search projects")
+                        Glyph(LucideIcons.Search, Color.White, size = 24.dp, description = stringResource(R.string.ui_search_projects))
                     }
                 }
                 Spacer(Modifier.height(176.dp))
                 Column(Modifier.padding(horizontal = 16.dp).clickable(onClick = onNewVideo)) {
-                    Text("Ready when you are", style = ink(14f, color = Color.White.copy(alpha = 0.92f)))
+                    Text(stringResource(R.string.ui_ready_when_you_are), style = ink(14f, color = Color.White.copy(alpha = 0.92f)))
                     Spacer(Modifier.height(2.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Make your next video", style = ink(21f, FontWeight.Bold, Color.White))
+                        Text(stringResource(R.string.ui_make_your_next_video), style = ink(21f, FontWeight.Bold, Color.White))
                         Spacer(Modifier.width(6.dp))
                         Box(Modifier.size(18.dp).clip(RoundedCornerShape(4.dp)).background(Color.White.copy(alpha = 0.3f)), contentAlignment = Alignment.Center) {
                             Glyph(LucideIcons.ChevronRight, Color.White, size = 14.dp)
@@ -564,10 +567,10 @@ private fun EditTab(
                 }
                 Spacer(Modifier.height(16.dp))
                 Row(Modifier.fillMaxWidth().height(112.dp).padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CreateCard("New video", Modifier.weight(1.7f), onNewVideo) {
+                    CreateCard(stringResource(R.string.ui_new_video), Modifier.weight(1.7f), onNewVideo) {
                         Glyph(LucideIcons.Plus, Home.OnInk, size = 18.dp)
                     }
-                    CreateCard("Edit photo", Modifier.weight(1f), onCaptions) {
+                    CreateCard(stringResource(R.string.ui_edit_photo), Modifier.weight(1f), onCaptions) {
                         Glyph(LucideIcons.Image, Home.OnInk, size = 16.dp)
                     }
                 }
@@ -588,7 +591,7 @@ private fun EditTab(
                     Modifier.align(Alignment.CenterEnd).padding(end = 16.dp).size(46.dp, 70.dp)
                         .clip(RoundedCornerShape(6.dp)).background(Home.More).clickable(onClick = onAllProjects),
                     contentAlignment = Alignment.Center,
-                ) { Glyph(LucideIcons.ChevronRight, Color.White, size = 24.dp, description = "All projects") }
+                ) { Glyph(LucideIcons.ChevronRight, Color.White, size = 24.dp, description = stringResource(R.string.ui_all_projects)) }
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -601,7 +604,7 @@ private fun EditTab(
                     ) {
                         Glyph(s.icon, Home.Ink, size = 26.dp)
                         Spacer(Modifier.height(10.dp))
-                        Text(s.label, style = ink(13f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(stringResource(s.label), style = ink(13f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
@@ -616,7 +619,7 @@ private fun EditTab(
  * button to close it, as the reference shows its own.
  */
 @Composable
-private fun ToolsSheet(title: String, tools: List<Triple<String, String, String>>, onClose: () -> Unit, onTool: (String) -> Unit) {
+private fun ToolsSheet(title: String, tools: List<Triple<String, Int, Int>>, onClose: () -> Unit, onTool: (String) -> Unit) {
     androidx.activity.compose.BackHandler(onBack = onClose)
     Box(
         Modifier.fillMaxSize()
@@ -648,8 +651,8 @@ private fun ToolsSheet(title: String, tools: List<Triple<String, String, String>
                     }
                     Spacer(Modifier.width(16.dp))
                     Column {
-                        Text(name, style = ink(16f, FontWeight.Medium))
-                        Text(line, style = ink(13f, color = Home.Muted))
+                        Text(stringResource(name), style = ink(16f, FontWeight.Medium))
+                        Text(stringResource(line), style = ink(13f, color = Home.Muted))
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -658,7 +661,7 @@ private fun ToolsSheet(title: String, tools: List<Triple<String, String, String>
             Box(
                 Modifier.size(52.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Home.Round).clickable(onClick = onClose),
                 contentAlignment = Alignment.Center,
-            ) { Glyph(LucideIcons.X, Home.Ink, size = 20.dp, description = "Close") }
+            ) { Glyph(LucideIcons.X, Home.Ink, size = 20.dp, description = stringResource(R.string.ui_close)) }
         }
     }
 }
@@ -717,7 +720,7 @@ private fun StripTile(p: ProjectSummary, onClick: () -> Unit) {
         Row(Modifier.align(Alignment.BottomStart).padding(horizontal = 5.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Glyph(if (isPhoto(p)) LucideIcons.Image else LucideIcons.Scissors, Color.White, size = 10.dp)
             Spacer(Modifier.width(3.dp))
-            Text(p.name.ifBlank { "Untitled" }, style = ink(10.5f, FontWeight.Medium, Color.White), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(p.name.ifBlank { stringResource(R.string.ui_untitled) }, style = ink(10.5f, FontWeight.Medium, Color.White), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -775,7 +778,7 @@ private fun ProjectsTab(
                         Glyph(LucideIcons.Search, Home.Muted, size = 18.dp)
                         Spacer(Modifier.width(8.dp))
                         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                            if (query.isEmpty()) Text("Search projects", style = ink(15f, color = Home.Muted))
+                            if (query.isEmpty()) Text(stringResource(R.string.ui_search_projects), style = ink(15f, color = Home.Muted))
                             BasicTextField(
                                 value = query,
                                 onValueChange = { query = it },
@@ -787,20 +790,20 @@ private fun ProjectsTab(
                         }
                     }
                     Text(
-                        "Cancel",
+                        stringResource(R.string.ui_cancel),
                         style = ink(15f),
                         modifier = Modifier.clickable { query = ""; onSearching(false) }.padding(horizontal = 10.dp, vertical = 8.dp),
                     )
                 } else {
-                    Text("Projects", style = ink(22f, FontWeight.Bold), modifier = Modifier.weight(1f))
+                    Text(stringResource(R.string.ui_projects), style = ink(22f, FontWeight.Bold), modifier = Modifier.weight(1f))
                     Box(Modifier.size(44.dp).clip(RoundedCornerShape(22.dp)).clickable { onSearching(true) }, contentAlignment = Alignment.Center) {
-                        Glyph(LucideIcons.Search, Home.Ink, size = 24.dp, description = "Search projects")
+                        Glyph(LucideIcons.Search, Home.Ink, size = 24.dp, description = stringResource(R.string.ui_search_projects))
                     }
                 }
             }
             // the shelves along the top, as the reference has its Local and Trash
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-                listOf("Local" to false, "Trash" to true).forEach { (label, isTrash) ->
+                listOf(stringResource(R.string.ui_local) to false, stringResource(R.string.ui_trash) to true).forEach { (label, isTrash) ->
                     val on = showingTrash == isTrash
                     Column(
                         Modifier.clickable { onShowTrash(isTrash) }.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -815,7 +818,7 @@ private fun ProjectsTab(
             Box(Modifier.fillMaxWidth().height(1.dp).background(Home.Hairline))
             if (showingTrash) {
                 Text(
-                    "Projects here are deleted for good after 30 days.",
+                    stringResource(R.string.ui_projects_here_are_deleted_for_good_after_30_days),
                     style = ink(13f, color = Home.Muted),
                     modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp),
                 )
@@ -823,7 +826,7 @@ private fun ProjectsTab(
                 when {
                     bin == null -> Unit
                     bin.isEmpty() -> Box(Modifier.fillMaxWidth().padding(top = 96.dp), contentAlignment = Alignment.Center) {
-                        Text("The Trash is empty", style = ink(14f, color = Home.Muted))
+                        Text(stringResource(R.string.ui_the_trash_is_empty), style = ink(14f, color = Home.Muted))
                     }
                     else -> LazyColumn(Modifier.fillMaxSize()) {
                         items(bin, key = { it.path }) { p -> ProjectRow(p, ticked = null, onOpen = { onTrashMenu(p) }, onMenu = { onTrashMenu(p) }) }
@@ -833,7 +836,7 @@ private fun ProjectsTab(
             }
             if (!projects.isNullOrEmpty()) {
                 Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 12.dp, bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("All", "Video", "Photo").forEachIndexed { i, name ->
+                    listOf(stringResource(R.string.ui_all), stringResource(R.string.ui_video), stringResource(R.string.ui_photo)).forEachIndexed { i, name ->
                         Box(
                             Modifier.height(34.dp).clip(RoundedCornerShape(8.dp))
                                 .border(if (i == kind) 1.5.dp else 1.dp, if (i == kind) Home.Ink else Home.Hairline, RoundedCornerShape(8.dp))
@@ -844,9 +847,9 @@ private fun ProjectsTab(
                 }
                 val count = shown?.size ?: projects.size
                 Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("$count project${if (count == 1) "" else "s"}", style = ink(16f, FontWeight.Medium), modifier = Modifier.weight(1f))
+                    Text(pluralStringResource(R.plurals.project_count, count, count), style = ink(16f, FontWeight.Medium), modifier = Modifier.weight(1f))
                     Text(
-                        if (managing == null) "Select" else "Done",
+                        if (managing == null) stringResource(R.string.ui_select) else stringResource(R.string.ui_done),
                         style = ink(15f, color = Home.Muted),
                         modifier = Modifier.clickable { onManaging(if (managing == null) emptySet() else null) }.padding(8.dp),
                     )
@@ -857,7 +860,7 @@ private fun ProjectsTab(
                     CircularProgressIndicator(color = Palette.Accent, modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
                 }
                 shown.isEmpty() -> Box(Modifier.fillMaxWidth().padding(top = 96.dp), contentAlignment = Alignment.Center) {
-                    Text(if (searching && query.isNotBlank()) "No projects found" else "No projects yet", style = ink(14f, color = Home.Muted))
+                    Text(if (searching && query.isNotBlank()) stringResource(R.string.ui_no_projects_found) else stringResource(R.string.ui_no_projects_yet), style = ink(14f, color = Home.Muted))
                 }
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 88.dp)) {
                     items(shown, key = { it.path }) { p ->
@@ -890,7 +893,7 @@ private fun ProjectsTab(
                     Glyph(LucideIcons.Plus, Palette.Accent, size = 16.dp)
                 }
                 Spacer(Modifier.width(8.dp))
-                Text("Create", style = ink(17f, FontWeight.Medium, Color.White))
+                Text(stringResource(R.string.ui_create), style = ink(17f, FontWeight.Medium, Color.White))
             }
         }
     }
@@ -915,7 +918,7 @@ private fun ProjectRow(p: ProjectSummary, ticked: Boolean?, onOpen: () -> Unit, 
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(p.name.ifBlank { "Untitled" }, style = ink(15f, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(p.name.ifBlank { stringResource(R.string.ui_untitled) }, style = ink(15f, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(4.dp))
             Text(stamp(p.modifiedMs), style = ink(13f, color = Home.Muted))
             Spacer(Modifier.height(4.dp))
@@ -933,7 +936,7 @@ private fun ProjectRow(p: ProjectSummary, ticked: Boolean?, onOpen: () -> Unit, 
         }
         if (ticked == null) {
             Box(Modifier.size(40.dp).clip(RoundedCornerShape(20.dp)).clickable(onClick = onMenu), contentAlignment = Alignment.Center) {
-                Glyph(LucideIcons.Ellipsis, Home.Muted, size = 20.dp, description = "More")
+                Glyph(LucideIcons.Ellipsis, Home.Muted, size = 20.dp, description = stringResource(R.string.ui_more))
             }
         } else {
             Box(
@@ -967,10 +970,10 @@ private fun SelectBar(all: Boolean, count: Int, onAll: () -> Unit, onDelete: () 
     Column(Modifier.fillMaxWidth().background(Home.Background).navigationBarsPadding()) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Home.Hairline))
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (all) "Deselect all" else "Select all", style = ink(15f), modifier = Modifier.clickable(onClick = onAll).padding(8.dp))
+            Text(if (all) stringResource(R.string.ui_deselect_all) else stringResource(R.string.ui_select_all), style = ink(15f), modifier = Modifier.clickable(onClick = onAll).padding(8.dp))
             Spacer(Modifier.weight(1f))
             Text(
-                "Delete ($count)",
+                stringResource(R.string.delete_count, count),
                 style = ink(15f, FontWeight.SemiBold, if (count == 0) Home.Muted else Palette.Danger),
                 modifier = Modifier.clickable(enabled = count > 0, onClick = onDelete).padding(8.dp),
             )
@@ -995,9 +998,9 @@ private fun BottomBar(tab: Int, latest: ProjectSummary?, onTab: (Int) -> Unit) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Home.Hairline))
         Row(Modifier.fillMaxWidth().height(58.dp)) {
             listOf(
-                Triple("Edit", LucideIcons.Scissors, 0),
-                Triple("Projects", LucideIcons.Folder, 1),
-                Triple("Me", LucideIcons.UserRound, 2),
+                Triple(stringResource(R.string.ui_edit), LucideIcons.Scissors, 0),
+                Triple(stringResource(R.string.ui_projects), LucideIcons.Folder, 1),
+                Triple(stringResource(R.string.ui_me), LucideIcons.UserRound, 2),
             ).forEach { (label, icon, i) ->
                 val on = tab == i
                 Column(
@@ -1037,26 +1040,26 @@ private fun MeTab(onLicences: () -> Unit, onAbout: () -> Unit, onCleared: (Strin
     LaunchedEffect(Unit) { cache = withContext(Threads.commands) { cacheSize(context) } }
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Settings", style = ink(22f, FontWeight.Bold))
+            Text(stringResource(R.string.ui_settings), style = ink(22f, FontWeight.Bold))
         }
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-            SettingRow("Clear cache", cache?.let(::size) ?: "") { clearing = true }
-            SettingRow("Licences", null, onLicences)
-            SettingRow("About CapCraft", null, onAbout)
-            SettingRow("Version", version, null)
+            SettingRow(stringResource(R.string.ui_clear_cache), cache?.let(::size) ?: "") { clearing = true }
+            SettingRow(stringResource(R.string.ui_licences), null, onLicences)
+            SettingRow(stringResource(R.string.ui_about_capcraft), null, onAbout)
+            SettingRow(stringResource(R.string.ui_version), version, null)
         }
     }
     if (clearing) {
         HomeConfirm(
-            text = "Clear the cache? Previews and waveforms are made again when needed; projects are kept.",
-            confirm = "Clear",
+            text = stringResource(R.string.clear_cache_prompt),
+            confirm = stringResource(R.string.ui_clear),
             onDismiss = { clearing = false },
         ) {
             clearing = false
             scope.launch {
                 val freed = withContext(Threads.commands) { clearCaches(context) }
                 cache = withContext(Threads.commands) { cacheSize(context) }
-                onCleared("Cleared ${size(freed)}")
+                onCleared(context.getString(R.string.cache_cleared, size(freed)))
             }
         }
     }
@@ -1086,7 +1089,7 @@ private fun Page(title: String, onBack: () -> Unit, content: @Composable () -> U
         Box(Modifier.fillMaxWidth().height(50.dp), contentAlignment = Alignment.Center) {
             Text(title, style = ink(17f, FontWeight.SemiBold))
             Box(Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(44.dp).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
-                Glyph(LucideIcons.ChevronLeft, Home.Ink, size = 24.dp, description = "Back")
+                Glyph(LucideIcons.ChevronLeft, Home.Ink, size = 24.dp, description = stringResource(R.string.ui_back))
             }
         }
         content()
@@ -1101,26 +1104,25 @@ private const val SOURCE_URL = "https://github.com/artcraft-android/capcraft-and
 private fun AboutScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val version = remember { appVersion(context) }
-    Page("About CapCraft", onBack) {
+    Page(stringResource(R.string.ui_about_capcraft), onBack) {
         Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(Modifier.height(24.dp))
             Text("CapCraft", style = ink(26f, FontWeight.Bold))
             Spacer(Modifier.height(6.dp))
-            Text("Version $version", style = ink(13f, color = Home.Muted))
+            Text(stringResource(R.string.version_number, version), style = ink(13f, color = Home.Muted))
             Spacer(Modifier.height(28.dp))
             Text(
-                "A free video editor that keeps your work on your phone. Built on Concat's engine; free " +
-                    "software under the GNU Affero General Public License, version 3 or later.",
+                stringResource(R.string.about_description),
                 style = ink(13f, color = Home.Muted).copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center),
             )
             Spacer(Modifier.height(16.dp))
             Text(
-                "Not affiliated with or endorsed by ByteDance or CapCut.",
+                stringResource(R.string.about_disclaimer),
                 style = ink(13f, color = Home.Muted).copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center),
             )
             Spacer(Modifier.height(28.dp))
             // the source, as the licence asks of every copy handed on
-            Text("Source code", style = ink(13f, color = Home.Muted))
+            Text(stringResource(R.string.ui_source_code), style = ink(13f, color = Home.Muted))
             Spacer(Modifier.height(4.dp))
             Text(
                 SOURCE_URL.removePrefix("https://"),
@@ -1164,12 +1166,12 @@ private fun LicencesScreen(onBack: () -> Unit) {
     val files = listOf(
         "NOTICE.md" to "CapCraft",
         "LICENSE.txt" to "GNU Affero General Public License",
-        "THIRD_PARTY_NOTICES.md" to "Engine third-party notices",
-        "LICENSE-lucide.txt" to "Lucide icons",
+        "THIRD_PARTY_NOTICES.md" to stringResource(R.string.ui_engine_third_party_notices),
+        "LICENSE-lucide.txt" to stringResource(R.string.ui_lucide_icons),
         "LICENSE-material-symbols.txt" to "Material Symbols",
     )
     var open by remember { mutableStateOf<String?>(null) }
-    Page(files.firstOrNull { it.first == open }?.second ?: "Licences", onBack = { if (open != null) open = null else onBack() }) {
+    Page(files.firstOrNull { it.first == open }?.second ?: stringResource(R.string.ui_licences), onBack = { if (open != null) open = null else onBack() }) {
         val file = open
         if (file == null) {
             files.forEach { (name, title) ->
@@ -1211,13 +1213,14 @@ private fun Scrim(onDismiss: () -> Unit, alignment: Alignment, content: @Composa
 }
 
 /** How long ago a project was changed, briefly. */
+@Composable
 private fun ago(ms: Long): String {
     val minutes = (System.currentTimeMillis() - ms) / 60_000
     return when {
-        minutes < 1 -> "just now"
-        minutes < 60 -> "${minutes}m ago"
-        minutes < 60 * 24 -> "${minutes / 60}h ago"
-        minutes < 60 * 24 * 30 -> "${minutes / (60 * 24)}d ago"
+        minutes < 1 -> stringResource(R.string.ui_just_now)
+        minutes < 60 -> stringResource(R.string.minutes_ago, minutes)
+        minutes < 60 * 24 -> stringResource(R.string.hours_ago, minutes / 60)
+        minutes < 60 * 24 * 30 -> stringResource(R.string.days_ago, minutes / (60 * 24))
         else -> stamp(ms).substringBefore(' ')
     }
 }
@@ -1238,14 +1241,14 @@ private fun TrashSheet(p: ProjectSummary, onDismiss: () -> Unit, onRestore: () -
                 }
                 Spacer(Modifier.width(12.dp))
                 Column {
-                    Text(p.name.ifBlank { "Untitled" }, style = ink(15f, FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(p.name.ifBlank { stringResource(R.string.ui_untitled) }, style = ink(15f, FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(2.dp))
                     Text(size(p.sizeBytes), style = ink(12f, color = Home.Muted))
                 }
             }
             Box(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp).height(1.dp).background(Home.Hairline))
-            SheetRow(LucideIcons.RotateCcw, "Restore", onRestore)
-            SheetRow(LucideIcons.Trash2, "Delete for good", onDelete)
+            SheetRow(LucideIcons.RotateCcw, stringResource(R.string.ui_restore), onRestore)
+            SheetRow(LucideIcons.Trash2, stringResource(R.string.ui_delete_for_good), onDelete)
         }
     }
 }
@@ -1266,15 +1269,15 @@ private fun ProjectSheet(p: ProjectSummary, onDismiss: () -> Unit, onRename: () 
                 }
                 Spacer(Modifier.width(12.dp))
                 Column {
-                    Text(p.name.ifBlank { "Untitled" }, style = ink(15f, FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(p.name.ifBlank { stringResource(R.string.ui_untitled) }, style = ink(15f, FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(2.dp))
-                    Text("${size(p.sizeBytes)} · Updated ${ago(p.modifiedMs)}", style = ink(12f, color = Home.Muted))
+                    Text(stringResource(R.string.project_updated, size(p.sizeBytes), ago(p.modifiedMs)), style = ink(12f, color = Home.Muted))
                 }
             }
             Box(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp).height(1.dp).background(Home.Hairline))
-            SheetRow(LucideIcons.Pencil, "Rename", onRename)
-            SheetRow(LucideIcons.Copy, "Duplicate", onDuplicate)
-            SheetRow(LucideIcons.Trash2, "Delete", onDelete)
+            SheetRow(LucideIcons.Pencil, stringResource(R.string.ui_rename), onRename)
+            SheetRow(LucideIcons.Copy, stringResource(R.string.ui_duplicate), onDuplicate)
+            SheetRow(LucideIcons.Trash2, stringResource(R.string.ui_delete), onDelete)
         }
     }
 }
@@ -1300,9 +1303,9 @@ private fun RenameSheet(current: String, onDismiss: () -> Unit, onDone: (String)
                 .navigationBarsPadding().imePadding().padding(horizontal = 16.dp).padding(bottom = 12.dp),
         ) {
             Box(Modifier.fillMaxWidth().height(50.dp), contentAlignment = Alignment.Center) {
-                Text("Rename", style = ink(16f, FontWeight.Bold))
+                Text(stringResource(R.string.ui_rename), style = ink(16f, FontWeight.Bold))
                 Box(Modifier.align(Alignment.CenterEnd).size(40.dp).clickable(onClick = onDismiss), contentAlignment = Alignment.CenterEnd) {
-                    Glyph(LucideIcons.X, Home.Ink, size = 22.dp, description = "Close")
+                    Glyph(LucideIcons.X, Home.Ink, size = 22.dp, description = stringResource(R.string.ui_close))
                 }
             }
             Row(
@@ -1332,7 +1335,7 @@ private fun RenameSheet(current: String, onDismiss: () -> Unit, onDone: (String)
                     .background(if (ok) Palette.Accent else Palette.Accent.copy(alpha = 0.4f))
                     .clickable(enabled = ok) { onDone(text.text.trim()) },
                 contentAlignment = Alignment.Center,
-            ) { Text("Confirm", style = ink(15f, FontWeight.Medium, Color.White)) }
+            ) { Text(stringResource(R.string.ui_confirm), style = ink(15f, FontWeight.Medium, Color.White)) }
         }
     }
 }
@@ -1351,7 +1354,7 @@ private fun HomeConfirm(text: String, confirm: String, onDismiss: () -> Unit, on
                 Box(
                     Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(6.dp)).background(Home.Field).clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
-                ) { Text("Cancel", style = ink(15f, FontWeight.Medium)) }
+                ) { Text(stringResource(R.string.ui_cancel), style = ink(15f, FontWeight.Medium)) }
                 Box(
                     Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(6.dp)).background(Palette.Accent).clickable(onClick = onConfirm),
                     contentAlignment = Alignment.Center,
